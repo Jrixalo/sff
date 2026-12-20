@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1280" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1B1714"/>
+      <stop offset="52%" stop-color="#161311"/>
+      <stop offset="100%" stop-color="#120F0E"/>
+    </linearGradient>
+    <radialGradient id="warmCream" cx="18%" cy="14%" r="52%">
+      <stop offset="0%" stop-color="#F2E5CF" stop-opacity="0.16"/>
+      <stop offset="52%" stop-color="#D9C5A8" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#161311" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="warmRed" cx="80%" cy="62%" r="46%">
+      <stop offset="0%" stop-color="#B85049" stop-opacity="0.25"/>
+      <stop offset="52%" stop-color="#7D302C" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#161311" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="frostPanel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7EFE2" stop-opacity="0.095"/>
+      <stop offset="55%" stop-color="#F2E6D2" stop-opacity="0.032"/>
+      <stop offset="100%" stop-color="#B85049" stop-opacity="0.055"/>
+    </linearGradient>
+    <linearGradient id="frostRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7EFE2" stop-opacity="0.32"/>
+      <stop offset="48%" stop-color="#E6D7C1" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#B24A44" stop-opacity="0.30"/>
+    </linearGradient>
+    <linearGradient id="creamBar" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FBF4E9"/>
+      <stop offset="100%" stop-color="#DCD0BC"/>
+    </linearGradient>
+    <linearGradient id="redBar" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#CE665E"/>
+      <stop offset="100%" stop-color="#87332F"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="870" y1="180" x2="1120" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F2E5CF" stop-opacity="0.18"/>
+      <stop offset="50%" stop-color="#C45C54" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#F2E5CF" stop-opacity="0.22"/>
+    </linearGradient>
+    <filter id="grain" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" seed="11"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 0.96  0 0 0 0 0.91  0 0 0 0 0.83  0 0 0 0.038 0"/>
+    </filter>
+    <clipPath id="outer">
+      <rect x="0.5" y="0.5" width="1279" height="359" rx="24"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#outer)">
+    <!-- Soft warm matte base -->
+    <rect width="1280" height="360" fill="url(#bg)"/>
+    <rect width="1280" height="360" fill="url(#warmCream)"/>
+    <rect width="1280" height="360" fill="url(#warmRed)"/>
+
+    <!-- Calm translucent organic frosted arch in backdrop -->
+    <circle cx="1010" cy="186" r="245" fill="#F5EBDC" fill-opacity="0.022" stroke="#F5EBDC" stroke-opacity="0.055" stroke-width="1"/>
+    <circle cx="1010" cy="186" r="175" fill="none" stroke="#B85049" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="3 7"/>
+    <path d="M-20 296C260 220 560 326 890 250C1060 210 1180 224 1300 184V370H-20V296Z" fill="#F5EBDC" fill-opacity="0.02"/>
+
+    <!-- Quiet header line with soft registration dots -->
+    <circle cx="56" cy="34" r="4" fill="#BD564F"/>
+    <text x="71" y="38.5" fill="#B9AD9C" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" letter-spacing="1.8">io.github.jrixalo.sff</text>
+    <text x="1224" y="38.5" text-anchor="end" fill="#8A7F71" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" letter-spacing="1.4">protocol v2.2  ·  port 53317  ·  linux</text>
+    <line x1="52" y1="54" x2="1228" y2="54" stroke="#F5EBDC" stroke-opacity="0.08" stroke-width="1"/>
+
+    <!-- Left frosted ceramic mark tile -->
+    <rect x="52" y="96" width="122" height="122" rx="30" fill="url(#frostPanel)" stroke="url(#frostRim)" stroke-width="1.25"/>
+    <g transform="rotate(-10 113 157)">
+      <rect x="78" y="124" width="64" height="17" rx="8.5" fill="url(#creamBar)"/>
+      <rect x="89" y="147" width="60" height="15" rx="7.5" fill="#F5EBDC" fill-opacity="0.18" stroke="#F5EBDC" stroke-opacity="0.32" stroke-width="1"/>
+      <rect x="77" y="168" width="58" height="17" rx="8.5" fill="url(#redBar)"/>
+      <circle cx="146" cy="176.5" r="4.3" fill="#C96058" stroke="#F5EBDC" stroke-opacity="0.48" stroke-width="1.2"/>
+    </g>
+
+    <!-- Warm editorial wordmark + italic serif tagline -->
+    <text x="200" y="162" fill="#F4ECDE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="80" font-weight="600" letter-spacing="3">SFF</text>
+    <line x1="204" y1="184" x2="236" y2="184" stroke="#BD564F" stroke-width="2" stroke-linecap="round"/>
+    <text x="248" y="189.5" fill="#D5C8B5" font-family="Georgia, 'Iowan Old Style', 'Noto Serif', serif" font-size="18.5" font-style="italic" letter-spacing="0.4">Somewhat Fucking Fast</text>
+
+    <!-- Soft summary line -->
+    <text x="54" y="264" fill="#E8DDCB" font-family="Georgia, 'Iowan Old Style', 'Noto Serif', serif" font-size="19" font-weight="400">Quiet, direct LAN transfers — crafted for Linux.</text>
+    <text x="54" y="290" fill="#9E9283" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.8">Rust + GTK4/libadwaita  ·  mTLS SHA-256 pinning  ·  UDP multicast  ·  BLAKE3 verified</text>
+
+    <!-- Right calm frosted-glass transfer card -->
+    <rect x="748" y="90" width="480" height="212" rx="22" fill="url(#frostPanel)" stroke="url(#frostRim)" stroke-width="1.15"/>
+    <text x="774" y="119" fill="#B5A897" font-family="Georgia, 'Iowan Old Style', 'Noto Serif', serif" font-size="13" font-style="italic">Direct peer channel</text>
+    <rect x="1136" y="104" width="66" height="22" rx="11" fill="#F5EBDC" fill-opacity="0.07" stroke="#F5EBDC" stroke-opacity="0.14"/>
+    <circle cx="1149" cy="115" r="3" fill="#C45C54"/>
+    <text x="1158" y="118.5" fill="#E5D9C7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" letter-spacing="0.8">mTLS</text>
+    <line x1="774" y1="136" x2="1202" y2="136" stroke="#F5EBDC" stroke-opacity="0.07"/>
+
+    <!-- Peer A ceramic pebble -->
+    <rect x="780" y="158" width="98" height="82" rx="18" fill="#1C1815" stroke="#F5EBDC" stroke-opacity="0.22" stroke-width="1"/>
+    <rect x="796" y="175" width="38" height="6" rx="3" fill="#F2E6D2" fill-opacity="0.88"/>
+    <rect x="796" y="189" width="58" height="4" rx="2" fill="#F2E6D2" fill-opacity="0.18"/>
+    <rect x="796" y="199" width="44" height="4" rx="2" fill="#F2E6D2" fill-opacity="0.11"/>
+    <text x="796" y="226" fill="#A99D8D" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" letter-spacing="0.9">peer a</text>
+
+    <!-- Soft curved flowing ribbons -->
+    <path d="M878 182C932 166 1044 226 1100 182" stroke="#F5EBDC" stroke-opacity="0.14" stroke-width="1.2" stroke-linecap="round"/>
+    <path d="M878 200C946 184 1028 214 1100 198" stroke="url(#ribbon)" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M878 218C940 232 1034 176 1100 214" stroke="#B85049" stroke-opacity="0.25" stroke-width="1.2" stroke-linecap="round"/>
+
+    <!-- Floating rounded frosted & red capsules -->
+    <rect x="928" y="189" width="52" height="12" rx="6" fill="#BC5850" stroke="#F5EBDC" stroke-opacity="0.3" stroke-width="0.9"/>
+    <rect x="990" y="195" width="36" height="10" rx="5" fill="#F2E6D2" fill-opacity="0.88"/>
+    <circle cx="1044" cy="199" r="4" fill="#F2E6D2" fill-opacity="0.5"/>
+    <circle cx="910" cy="179" r="3" fill="#BD564F" fill-opacity="0.7"/>
+
+    <!-- Peer B ceramic pebble -->
+    <rect x="1100" y="158" width="98" height="82" rx="18" fill="#1C1815" stroke="#B85049" stroke-opacity="0.48" stroke-width="1"/>
+    <rect x="1116" y="175" width="38" height="6" rx="3" fill="#C45C54"/>
+    <rect x="1116" y="189" width="58" height="4" rx="2" fill="#F2E6D2" fill-opacity="0.18"/>
+    <rect x="1116" y="199" width="48" height="4" rx="2" fill="#F2E6D2" fill-opacity="0.11"/>
+    <text x="1116" y="226" fill="#C7B9A5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" letter-spacing="0.9">peer b</text>
+
+    <!-- Soft card footer -->
+    <line x1="774" y1="262" x2="1202" y2="262" stroke="#F5EBDC" stroke-opacity="0.07"/>
+    <text x="774" y="284" fill="#8C8072" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" letter-spacing="0.8">224.0.0.167  ·  ff12::fd3a:e420</text>
+    <text x="1202" y="284" text-anchor="end" fill="#C4665E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" letter-spacing="0.8">.sff.part → atomic</text>
+
+    <!-- Bottom calm rule -->
+    <line x1="52" y1="322" x2="1228" y2="322" stroke="#F5EBDC" stroke-opacity="0.065"/>
+    <text x="54" y="341" fill="#7D7366" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">no cloud  ·  no accounts  ·  apache-2.0  ·  milestone 1</text>
+    <text x="1226" y="341" text-anchor="end" fill="#7D7366" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">wayland + x11</text>
+
+    <!-- Tactile matte grain overlay -->
+    <rect width="1280" height="360" filter="url(#grain)"/>
+  </g>
+
+  <rect x="0.75" y="0.75" width="1278.5" height="358.5" rx="23.5" stroke="url(#frostRim)" stroke-width="1.15"/>
+</svg>
