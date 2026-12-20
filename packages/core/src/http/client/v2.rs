@@ -44,19 +44,22 @@ impl LsHttpClientV2 {
     ///
     /// Use this for HTTP-only connections or when client authentication is not needed.
     pub fn try_new_without_cert() -> Result<Self, ClientError> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        Self::try_new_without_cert_with_timeout(None)
+    }
 
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .danger_accept_invalid_certs(true)
-            .tls_info(true)
-            // Same as `create_reqwest_client`: peers are local, never proxy
-            // and never redirect.
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-
-        Ok(Self { client })
+    /// Creates a new HTTP client without TLS client certificate, applying an optional
+    /// request timeout and a bounded connect timeout.
+    pub fn try_new_without_cert_with_timeout(
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Self, ClientError> {
+        let connect_timeout = Some(
+            timeout
+                .map(|t| t.min(std::time::Duration::from_secs(10)))
+                .unwrap_or_else(|| std::time::Duration::from_secs(10)),
+        );
+        Ok(Self {
+            client: super::create_plain_reqwest_client(timeout, connect_timeout)?,
+        })
     }
 
     /// Registers with another device for discovery.

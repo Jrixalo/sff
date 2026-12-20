@@ -1,10 +1,10 @@
 use crate::device_cert::DeviceIdentity;
 use crate::integrity::{
     ConflictPolicy, DestinationDecision, finalize_part, hash_file_blake3, part_path_for,
-    resolve_destination,
+    resolve_destination_with_reserved,
 };
 use crate::net_diag::is_virtual_interface_name;
-use crate::peers::{PeerRecord, PeerStore, now_unix};
+use crate::peers::{PeerRecord, PeerStore, now_unix, resolve_scoped_ipv6_host};
 use crate::stats::TransferStats;
 use anyhow::{Context, Result};
 use localsend::crypto::hash::sha256_file_content;
@@ -167,7 +167,7 @@ fn make_client(
             expected_fingerprint,
             timeout,
         )?),
-        ProtocolType::Http => Ok(LsHttpClientV2::try_new_without_cert()?),
+        ProtocolType::Http => Ok(LsHttpClientV2::try_new_without_cert_with_timeout(timeout)?),
     }
 }
 
@@ -189,6 +189,7 @@ pub async fn probe_peer_verified(
     timeout: Duration,
     local_port: u16,
 ) -> Result<(PeerRecord, bool)> {
+    let resolved_ip = resolve_scoped_ipv6_host(ip)?;
     let attempts: Vec<ProtocolType> = match (preferred_protocol, http_fallback) {
         (ProtocolType::Https, true) => vec![ProtocolType::Https, ProtocolType::Http],
         (p, _) => vec![p],
@@ -198,7 +199,7 @@ pub async fn probe_peer_verified(
     for proto in attempts {
         let client = make_client(identity, proto, None, Some(timeout))?;
         let payload = identity.to_register_dto_v2(local_port, proto, false);
-        match client.register(proto, ip, port, payload).await {
+        match client.register(proto, &resolved_ip, port, payload).await {
             Ok(res) => {
                 let verified = proto == ProtocolType::Https && res.cert_fingerprint.is_some();
                 let fp = if proto == ProtocolType::Https {
@@ -216,7 +217,7 @@ pub async fn probe_peer_verified(
                     PeerRecord {
                         alias: res.body.alias,
                         fingerprint: fp,
-                        ip: ip.to_string(),
+                        ip: resolved_ip.clone(),
                         port,
                         protocol: proto,
                         device_model: res.body.device_model,
@@ -421,6 +422,8 @@ pub async fn send_files_v2(
         anyhow::bail!("refusing plaintext HTTP send when a peer fingerprint is pinned");
     }
 
+    let resolved_ip = resolve_scoped_ipv6_host(&opts.ip)?;
+
     // Never allow silent HTTPS -> HTTP downgrade when a peer fingerprint is pinned.
     let allow_http_fallback = opts.http_fallback && opts.expected_fingerprint.is_none();
     let attempts: Vec<ProtocolType> = match (opts.protocol, allow_http_fallback) {
@@ -445,7 +448,7 @@ pub async fn send_files_v2(
             Some(Duration::from_secs(10)),
         )?;
         let reg = identity.to_register_dto_v2(opts.local_port, proto, false);
-        match client.register(proto, &opts.ip, opts.port, reg).await {
+        match client.register(proto, &resolved_ip, opts.port, reg).await {
             Ok(res) => {
                 chosen_proto = proto;
                 public_key = res.public_key;
@@ -494,7 +497,7 @@ pub async fn send_files_v2(
     let prep = client
         .prepare_upload(
             chosen_proto,
-            &opts.ip,
+            &resolved_ip,
             opts.port,
             public_key.clone(),
             PrepareUploadRequestDtoV2 {
@@ -538,7 +541,7 @@ pub async fn send_files_v2(
         ls_client
             .upload(
                 chosen_proto,
-                &opts.ip,
+                &resolved_ip,
                 opts.port,
                 public_key.clone(),
                 &prep_resp.session_id,
@@ -619,6 +622,10 @@ impl RunningReceiveServer {
     }
 }
 
+/// Default interactive approval prompt timeout before auto-declining so unanswered
+/// GUI prompts cannot hold the single Protocol v2.2 upload session slot open indefinitely.
+pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug)]
 pub struct IncomingTransferPrompt {
     pub session_id: String,
@@ -630,6 +637,9 @@ pub struct IncomingTransferPrompt {
     pub file_names: Vec<String>,
     pub total_bytes: u64,
     pub respond_tx: oneshot::Sender<bool>,
+    /// Cancelled when the prompt times out or the sender aborts (`PrepareUploadAborted`),
+    /// signalling the GUI to auto-dismiss the modal dialog.
+    pub cancel: CancellationToken,
 }
 
 /// Start a dual-stack Protocol v2.2 receive server (with optional UDP multicast)
@@ -641,17 +651,45 @@ pub async fn start_receive_server(
     peer_store: Option<Arc<Mutex<PeerStore>>>,
     received_tx: Option<mpsc::Sender<ReceivedFile>>,
 ) -> Result<RunningReceiveServer> {
-    start_receive_server_with_approval(identity, opts, peer_store, received_tx, None).await
+    start_receive_server_with_approval_and_timeout(
+        identity,
+        opts,
+        peer_store,
+        received_tx,
+        None,
+        DEFAULT_APPROVAL_TIMEOUT,
+    )
+    .await
 }
 
 /// Like [`start_receive_server`], with an optional interactive approval channel for
-/// untrusted senders when `auto_accept` is `false`.
+/// untrusted senders when `auto_accept` is `false` (using [`DEFAULT_APPROVAL_TIMEOUT`]).
 pub async fn start_receive_server_with_approval(
     identity: Arc<DeviceIdentity>,
     opts: ReceiveServerOptions,
     peer_store: Option<Arc<Mutex<PeerStore>>>,
     received_tx: Option<mpsc::Sender<ReceivedFile>>,
     approval_tx: Option<mpsc::Sender<IncomingTransferPrompt>>,
+) -> Result<RunningReceiveServer> {
+    start_receive_server_with_approval_and_timeout(
+        identity,
+        opts,
+        peer_store,
+        received_tx,
+        approval_tx,
+        DEFAULT_APPROVAL_TIMEOUT,
+    )
+    .await
+}
+
+/// Like [`start_receive_server_with_approval`] with an explicit interactive approval timeout.
+pub async fn start_receive_server_with_approval_and_timeout(
+    identity: Arc<DeviceIdentity>,
+    opts: ReceiveServerOptions,
+    peer_store: Option<Arc<Mutex<PeerStore>>>,
+    received_tx: Option<mpsc::Sender<ReceivedFile>>,
+    approval_tx: Option<mpsc::Sender<IncomingTransferPrompt>>,
+    approval_timeout: Duration,
 ) -> Result<RunningReceiveServer> {
     tokio::fs::create_dir_all(&opts.save_dir)
         .await
@@ -735,9 +773,12 @@ pub async fn start_receive_server_with_approval(
                             {
                                 tracing::info!("Discovered peer {} ({}:{})", rec.alias, rec.ip, rec.port);
                                 if let Some(store) = &mc_store {
-                                    let mut guard = store.lock().await;
-                                    guard.upsert_with_verification(rec, verified);
-                                    let _ = guard.save();
+                                    let snap = {
+                                        let mut guard = store.lock().await;
+                                        guard.upsert_with_verification(rec, verified);
+                                        guard.snapshot_for_save().ok().flatten()
+                                    };
+                                    let _ = PeerStore::persist_snapshot(snap).await;
                                 }
                             } else {
                                 let _ = mc_proto;
@@ -765,6 +806,66 @@ pub async fn start_receive_server_with_approval(
     let event_task = tokio::spawn(async move {
         let planned_dests: Arc<Mutex<HashMap<(String, String), PathBuf>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_approvals: Arc<Mutex<HashMap<String, CancellationToken>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        async fn allocate_batch_destinations(
+            planned_dests: &Arc<Mutex<HashMap<(String, String), PathBuf>>>,
+            session_id: &str,
+            dest_dir: &Path,
+            files: &HashMap<String, FileDto>,
+            conflict_policy: ConflictPolicy,
+        ) -> (HashSet<String>, usize) {
+            let _ = tokio::fs::create_dir_all(dest_dir).await;
+            let mut accepted_ids = HashSet::new();
+            let mut skipped = 0usize;
+
+            // Deterministic order prevents nondeterministic suffix assignment on collisions.
+            let mut ordered: Vec<(&String, &FileDto)> = files.iter().collect();
+            ordered.sort_by(|(id_a, fa), (id_b, fb)| {
+                fa.file_name.cmp(&fb.file_name).then_with(|| id_a.cmp(id_b))
+            });
+
+            let mut guard = planned_dests.lock().await;
+            let mut reserved: HashSet<PathBuf> = HashSet::new();
+            for existing_dest in guard.values() {
+                reserved.insert(existing_dest.clone());
+                reserved.insert(part_path_for(existing_dest));
+            }
+
+            for (file_id, file) in ordered {
+                let safe_name = sanitize(&file.file_name, Rules::Windows);
+                let candidate = dest_dir.join(&safe_name);
+                match resolve_destination_with_reserved(
+                    &candidate,
+                    file.sha256.as_deref(),
+                    Some(file.size),
+                    conflict_policy,
+                    &reserved,
+                )
+                .await
+                {
+                    Ok(DestinationDecision::SkipIdentical { existing, .. }) => {
+                        skipped += 1;
+                        tracing::info!("Skipping identical file: {}", existing.display());
+                    }
+                    Ok(DestinationDecision::WriteTo(final_dest)) => {
+                        reserved.insert(final_dest.clone());
+                        reserved.insert(part_path_for(&final_dest));
+                        guard.insert((session_id.to_string(), file_id.clone()), final_dest);
+                        accepted_ids.insert(file_id.clone());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed to resolve destination path (error kind: {:?})",
+                            err.kind()
+                        );
+                    }
+                }
+            }
+            (accepted_ids, skipped)
+        }
+
         while let Some(evt) = event_rx.recv().await {
             match evt {
                 ServerEventV2::Register {
@@ -774,28 +875,31 @@ pub async fn start_receive_server_with_approval(
                 } => {
                     tracing::info!("Register from {} ({ip}:{})", info.alias, info.port);
                     if let Some(store) = &peer_store {
-                        let mut guard = store.lock().await;
-                        guard.upsert_with_verification(
-                            PeerRecord {
-                                alias: info.alias,
-                                fingerprint: if info.fingerprint.is_empty() {
-                                    None
-                                } else {
-                                    Some(info.fingerprint.to_uppercase())
+                        let snap = {
+                            let mut guard = store.lock().await;
+                            guard.upsert_with_verification(
+                                PeerRecord {
+                                    alias: info.alias,
+                                    fingerprint: if info.fingerprint.is_empty() {
+                                        None
+                                    } else {
+                                        Some(info.fingerprint.to_uppercase())
+                                    },
+                                    ip: ip.to_string(),
+                                    port: info.port,
+                                    protocol: info.protocol,
+                                    device_model: info.device_model,
+                                    pinned: false,
+                                    trusted: false,
+                                    auto_accept: false,
+                                    save_dir: None,
+                                    last_seen_unix: now_unix(),
                                 },
-                                ip: ip.to_string(),
-                                port: info.port,
-                                protocol: info.protocol,
-                                device_model: info.device_model,
-                                pinned: false,
-                                trusted: false,
-                                auto_accept: false,
-                                save_dir: None,
-                                last_seen_unix: now_unix(),
-                            },
-                            fingerprint_verified,
-                        );
-                        let _ = guard.save();
+                                fingerprint_verified,
+                            );
+                            guard.snapshot_for_save().ok().flatten()
+                        };
+                        let _ = PeerStore::persist_snapshot(snap).await;
                     }
                 }
                 ServerEventV2::PrepareUpload {
@@ -827,6 +931,7 @@ pub async fn start_receive_server_with_approval(
                     if !allowed {
                         if let Some(prompt_tx) = approval_tx.clone() {
                             let planned = planned_dests.clone();
+                            let pending = pending_approvals.clone();
                             let dest_dir_owned = dest_dir.clone();
                             let sender_alias = info.alias.clone();
                             let sender_ip = ip.to_string();
@@ -839,6 +944,11 @@ pub async fn start_receive_server_with_approval(
                                 files.values().map(|f| f.file_name.clone()).collect();
                             file_names.sort();
                             let total_bytes: u64 = files.values().map(|f| f.size).sum();
+                            let prompt_cancel = CancellationToken::new();
+                            pending
+                                .lock()
+                                .await
+                                .insert(session_id.clone(), prompt_cancel.clone());
 
                             tokio::spawn(async move {
                                 let (respond_tx, respond_rx) = oneshot::channel();
@@ -852,57 +962,49 @@ pub async fn start_receive_server_with_approval(
                                     file_names,
                                     total_bytes,
                                     respond_tx,
+                                    cancel: prompt_cancel.clone(),
                                 };
                                 if prompt_tx.send(prompt).await.is_err() {
+                                    pending.lock().await.remove(&session_id);
                                     let _ = decision_tx.send(PrepareUploadDecisionV2::Decline);
                                     return;
                                 }
-                                let accepted = respond_rx.await.unwrap_or(false);
+
+                                let accepted = tokio::select! {
+                                    res = respond_rx => res.unwrap_or(false),
+                                    _ = prompt_cancel.cancelled() => {
+                                        tracing::info!(
+                                            "Approval prompt cancelled for aborted session {session_id}"
+                                        );
+                                        false
+                                    }
+                                    _ = tokio::time::sleep(approval_timeout) => {
+                                        tracing::warn!(
+                                            "Approval prompt timed out after {:?} for session {session_id}; auto-declining",
+                                            approval_timeout
+                                        );
+                                        prompt_cancel.cancel();
+                                        false
+                                    }
+                                };
+                                pending.lock().await.remove(&session_id);
+
                                 if !accepted {
                                     tracing::info!(
-                                        "User declined session {session_id} from {sender_alias} ({sender_ip})"
+                                        "Declined session {session_id} from {sender_alias} ({sender_ip})"
                                     );
                                     let _ = decision_tx.send(PrepareUploadDecisionV2::Decline);
                                     return;
                                 }
-                                let _ = tokio::fs::create_dir_all(&dest_dir_owned).await;
-                                let mut accepted_ids = HashSet::new();
-                                let mut skipped = 0usize;
-                                for (file_id, file) in &files {
-                                    let safe_name = sanitize(&file.file_name, Rules::Windows);
-                                    let candidate = dest_dir_owned.join(&safe_name);
-                                    match resolve_destination(
-                                        &candidate,
-                                        file.sha256.as_deref(),
-                                        Some(file.size),
-                                        conflict_policy,
-                                    )
-                                    .await
-                                    {
-                                        Ok(DestinationDecision::SkipIdentical {
-                                            existing, ..
-                                        }) => {
-                                            skipped += 1;
-                                            tracing::info!(
-                                                "Skipping identical file: {}",
-                                                existing.display()
-                                            );
-                                        }
-                                        Ok(DestinationDecision::WriteTo(final_dest)) => {
-                                            planned.lock().await.insert(
-                                                (session_id.clone(), file_id.clone()),
-                                                final_dest,
-                                            );
-                                            accepted_ids.insert(file_id.clone());
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                "Failed to resolve destination path (error kind: {:?})",
-                                                err.kind()
-                                            );
-                                        }
-                                    }
-                                }
+
+                                let (accepted_ids, skipped) = allocate_batch_destinations(
+                                    &planned,
+                                    &session_id,
+                                    &dest_dir_owned,
+                                    &files,
+                                    conflict_policy,
+                                )
+                                .await;
                                 tracing::info!(
                                     "User accepted session {session_id} from {sender_alias} ({sender_ip}) -> {} (accept={}, skip_identical={skipped})",
                                     dest_dir_owned.display(),
@@ -922,36 +1024,14 @@ pub async fn start_receive_server_with_approval(
                         continue;
                     }
 
-                    let _ = tokio::fs::create_dir_all(&dest_dir).await;
-                    let mut accepted_ids = HashSet::new();
-                    let mut skipped = 0usize;
-                    for (file_id, file) in &files {
-                        let safe_name = sanitize(&file.file_name, Rules::Windows);
-                        let candidate = dest_dir.join(&safe_name);
-                        match resolve_destination(
-                            &candidate,
-                            file.sha256.as_deref(),
-                            Some(file.size),
-                            conflict_policy,
-                        )
-                        .await
-                        {
-                            Ok(DestinationDecision::SkipIdentical { existing, .. }) => {
-                                skipped += 1;
-                                tracing::info!("Skipping identical file: {}", existing.display());
-                            }
-                            Ok(DestinationDecision::WriteTo(final_dest)) => {
-                                planned_dests
-                                    .lock()
-                                    .await
-                                    .insert((session_id.clone(), file_id.clone()), final_dest);
-                                accepted_ids.insert(file_id.clone());
-                            }
-                            Err(err) => {
-                                tracing::warn!("Failed to resolve destination path (error kind: {:?})", err.kind());
-                            }
-                        }
-                    }
+                    let (accepted_ids, skipped) = allocate_batch_destinations(
+                        &planned_dests,
+                        &session_id,
+                        &dest_dir,
+                        &files,
+                        conflict_policy,
+                    )
+                    .await;
 
                     tracing::info!(
                         "Accepting session {session_id} from {} ({ip}) -> {} (accept={}, skip_identical={skipped})",
@@ -969,10 +1049,12 @@ pub async fn start_receive_server_with_approval(
                     ..
                 } => {
                     let safe_name = sanitize(&file.file_name, Rules::Windows);
+                    // Preserve planned destination across upload retries until SessionEnd/Abort.
                     let final_dest = planned_dests
                         .lock()
                         .await
-                        .remove(&(session_id.clone(), file_id))
+                        .get(&(session_id.clone(), file_id))
+                        .cloned()
                         .unwrap_or_else(|| save_dir.join(&safe_name));
                     let part_path = part_path_for(&final_dest);
                     let (result_tx, result_rx) = oneshot::channel();
@@ -1053,7 +1135,24 @@ pub async fn start_receive_server_with_approval(
                         }
                     });
                 }
+                ServerEventV2::PrepareUploadAborted { session_id } => {
+                    if let Some(cancel) = pending_approvals.lock().await.remove(&session_id) {
+                        cancel.cancel();
+                    }
+                    planned_dests
+                        .lock()
+                        .await
+                        .retain(|(sid, _), _| sid != &session_id);
+                    tracing::info!("Prepare-upload aborted for session {session_id}");
+                }
                 ServerEventV2::SessionEnd { session_id, reason } => {
+                    if let Some(cancel) = pending_approvals.lock().await.remove(&session_id) {
+                        cancel.cancel();
+                    }
+                    planned_dests
+                        .lock()
+                        .await
+                        .retain(|(sid, _), _| sid != &session_id);
                     if reason != SessionEndReasonV2::Finished {
                         tracing::warn!("Session {session_id} ended: {reason:?}");
                     }

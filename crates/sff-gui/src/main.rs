@@ -474,13 +474,44 @@ fn populate_network_page(
                 )
             }
         }
-        FirewallStatus::Ufw { fix_command, .. } => (
-            "ufw active — check port".to_string(),
-            fix_command.clone(),
-            "check",
-            true,
-            Some(fix_command.clone()),
-        ),
+        FirewallStatus::Ufw {
+            active,
+            tcp_open,
+            udp_open,
+            status_note,
+            fix_command,
+            ..
+        } => {
+            if !*active {
+                (
+                    "ufw inactive (disabled)".to_string(),
+                    status_note
+                        .clone()
+                        .unwrap_or_else(|| "Local LAN transfers should not be blocked".to_string()),
+                    "clear",
+                    false,
+                    None,
+                )
+            } else if *tcp_open == Some(true) && *udp_open == Some(true) {
+                (
+                    "ufw active — port 53317 open".to_string(),
+                    "TCP and UDP rules are allowed".to_string(),
+                    "open",
+                    false,
+                    None,
+                )
+            } else {
+                (
+                    "ufw active — check port".to_string(),
+                    status_note
+                        .clone()
+                        .unwrap_or_else(|| fix_command.clone()),
+                    "check",
+                    true,
+                    Some(fix_command.clone()),
+                )
+            }
+        }
         FirewallStatus::Nftables { fix_command, .. } => (
             "nftables active".to_string(),
             fix_command.clone(),
@@ -1721,14 +1752,41 @@ fn build_ui(
                     let responder = Rc::new(RefCell::new(Some(prompt.respond_tx)));
                     let ov_dlg = ov_pump.clone();
                     let alias_dlg = prompt.sender_alias.clone();
+                    let cancel_dlg = prompt.cancel.clone();
+                    let closed_flag = Rc::new(RefCell::new(false));
+                    let closed_resp = closed_flag.clone();
                     dialog.connect_response(None, move |_, resp| {
+                        *closed_resp.borrow_mut() = true;
                         let accepted = resp == "accept";
                         if let Some(tx) = responder.borrow_mut().take() {
                             let _ = tx.send(accepted);
                         }
-                        if !accepted {
+                        if !accepted && !cancel_dlg.is_cancelled() {
                             show_toast(&ov_dlg, &format!("Declined transfer from {alias_dlg}"));
                         }
+                    });
+                    // Auto-dismiss modal dialog if the prompt times out or the sender aborts.
+                    let dlg_watch = dialog.clone();
+                    let cancel_watch = prompt.cancel;
+                    let closed_watch = closed_flag;
+                    let ov_watch = ov_pump.clone();
+                    let alias_watch = prompt.sender_alias;
+                    glib::timeout_add_local(Duration::from_millis(100), move || {
+                        if *closed_watch.borrow() {
+                            return glib::ControlFlow::Break;
+                        }
+                        if cancel_watch.is_cancelled() {
+                            *closed_watch.borrow_mut() = true;
+                            dlg_watch.close();
+                            show_toast(
+                                &ov_watch,
+                                &format!(
+                                    "Transfer request from {alias_watch} timed out or cancelled"
+                                ),
+                            );
+                            return glib::ControlFlow::Break;
+                        }
+                        glib::ControlFlow::Continue
                     });
                     dialog.present();
                 }

@@ -333,6 +333,34 @@ fn build_reqwest_client(
     Ok(client)
 }
 
+/// Creates a plain HTTP reqwest client (no client certificate) with
+/// local-only policy (no proxy, no redirects), scoped IPv6 DNS resolution,
+/// and configurable timeouts.
+pub(super) fn create_plain_reqwest_client(
+    timeout: Option<std::time::Duration>,
+    connect_timeout: Option<std::time::Duration>,
+) -> Result<reqwest::Client, ClientError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .danger_accept_invalid_certs(true)
+        .tls_info(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(ScopedHostResolver));
+
+    if let Some(connect_timeout) = connect_timeout {
+        builder = builder.connect_timeout(connect_timeout);
+    }
+
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+
+    Ok(builder.build()?)
+}
+
 /// DNS resolver that turns the synthetic host names produced by
 /// [`scoped_host::encode`] back into their scoped IPv6 socket address.
 /// Every other name is resolved by the system resolver, like by default.

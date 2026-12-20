@@ -22,6 +22,14 @@ pub enum FirewallStatus {
     },
     Ufw {
         active: bool,
+        #[serde(default)]
+        tcp_open: Option<bool>,
+        #[serde(default)]
+        udp_open: Option<bool>,
+        #[serde(default)]
+        rules_verified: bool,
+        #[serde(default)]
+        status_note: Option<String>,
         fix_command: String,
     },
     Nftables {
@@ -92,6 +100,88 @@ fn run_ok(cmd: &str, args: &[&str]) -> Option<String> {
     }
 }
 
+/// Interpret `firewall-cmd --query-port` output: exit 0 + `yes` => `Some(true)`,
+/// exit 1 + `no` => `Some(false)`, anything else => `None`.
+pub fn parse_firewall_cmd_query(exit_code: Option<i32>, stdout: &str) -> Option<bool> {
+    let trimmed = stdout.trim();
+    match (exit_code, trimmed) {
+        (Some(0), "yes") => Some(true),
+        (Some(1), "no") => Some(false),
+        _ => None,
+    }
+}
+
+fn query_firewalld_port(spec: &str) -> Option<bool> {
+    let out = Command::new("firewall-cmd")
+        .args(["--query-port", spec])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_firewall_cmd_query(out.status.code(), &stdout)
+}
+
+/// Parse `/etc/ufw/ufw.conf` for `ENABLED=yes` / `ENABLED=no`.
+pub fn parse_ufw_conf(content: &str) -> Option<bool> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("ENABLED=") {
+            let clean = val.trim().trim_matches('"').trim_matches('\'');
+            if clean.eq_ignore_ascii_case("yes") {
+                return Some(true);
+            }
+            if clean.eq_ignore_ascii_case("no") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `ufw status` output into `(active, tcp_open, udp_open)`.
+pub fn parse_ufw_status(stdout: &str, port: u16) -> (Option<bool>, Option<bool>, Option<bool>) {
+    let mut active = None;
+    let mut tcp_open = false;
+    let mut udp_open = false;
+    let port_str = port.to_string();
+    let tcp_tok = format!("{port}/tcp");
+    let udp_tok = format!("{port}/udp");
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Status:") {
+            let s = rest.trim().to_ascii_lowercase();
+            if s == "active" {
+                active = Some(true);
+            } else if s == "inactive" {
+                active = Some(false);
+            }
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if !upper.contains("ALLOW") {
+            continue;
+        }
+        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+        if first_tok == tcp_tok {
+            tcp_open = true;
+        } else if first_tok == udp_tok {
+            udp_open = true;
+        } else if first_tok == port_str {
+            tcp_open = true;
+            udp_open = true;
+        }
+    }
+
+    match active {
+        Some(true) => (Some(true), Some(tcp_open), Some(udp_open)),
+        Some(false) => (Some(false), None, None),
+        None => (None, None, None),
+    }
+}
+
 /// Inspect active Linux firewall tooling without requiring root privileges.
 pub fn detect_firewall(port: u16) -> FirewallStatus {
     if let Some(state) = run_ok("systemctl", &["is-active", "firewalld"])
@@ -99,8 +189,8 @@ pub fn detect_firewall(port: u16) -> FirewallStatus {
     {
         let tcp_spec = format!("{port}/tcp");
         let udp_spec = format!("{port}/udp");
-        let tcp_open = run_ok("firewall-cmd", &["--query-port", &tcp_spec]).map(|s| s == "yes");
-        let udp_open = run_ok("firewall-cmd", &["--query-port", &udp_spec]).map(|s| s == "yes");
+        let tcp_open = query_firewalld_port(&tcp_spec);
+        let udp_open = query_firewalld_port(&udp_spec);
         return FirewallStatus::Firewalld {
             active: true,
             tcp_open,
@@ -114,10 +204,73 @@ pub fn detect_firewall(port: u16) -> FirewallStatus {
     if let Some(state) = run_ok("systemctl", &["is-active", "ufw"])
         && state == "active"
     {
-        return FirewallStatus::Ufw {
-            active: true,
-            fix_command: format!("sudo ufw allow {port}/tcp && sudo ufw allow {port}/udp"),
-        };
+        let fix_command = format!("sudo ufw allow {port}/tcp && sudo ufw allow {port}/udp");
+
+        // 1. If permitted (e.g. root), inspect `ufw status` directly.
+        if let Some(out) = run_ok("ufw", &["status"]) {
+            let (status_active, tcp_open, udp_open) = parse_ufw_status(&out, port);
+            if let Some(is_active) = status_active {
+                let status_note = if is_active {
+                    None
+                } else {
+                    Some("ufw systemd unit is active, but ufw rules are disabled (Status: inactive)".to_string())
+                };
+                return FirewallStatus::Ufw {
+                    active: is_active,
+                    tcp_open,
+                    udp_open,
+                    rules_verified: true,
+                    status_note,
+                    fix_command,
+                };
+            }
+        }
+
+        // 2. Unprivileged fallback: inspect `/etc/ufw/ufw.conf` if readable.
+        let conf_enabled = std::fs::read_to_string("/etc/ufw/ufw.conf")
+            .ok()
+            .and_then(|c| parse_ufw_conf(&c));
+        match conf_enabled {
+            Some(false) => {
+                return FirewallStatus::Ufw {
+                    active: false,
+                    tcp_open: None,
+                    udp_open: None,
+                    rules_verified: false,
+                    status_note: Some(
+                        "ufw systemd unit is active, but /etc/ufw/ufw.conf has ENABLED=no (firewall disabled)"
+                            .to_string(),
+                    ),
+                    fix_command,
+                };
+            }
+            Some(true) => {
+                return FirewallStatus::Ufw {
+                    active: true,
+                    tcp_open: None,
+                    udp_open: None,
+                    rules_verified: false,
+                    status_note: Some(
+                        "ufw enabled in /etc/ufw/ufw.conf; rule state requires root (check with: sudo ufw status)"
+                            .to_string(),
+                    ),
+                    fix_command,
+                };
+            }
+            None => {
+                return FirewallStatus::Ufw {
+                    active: true,
+                    tcp_open: None,
+                    udp_open: None,
+                    rules_verified: false,
+                    status_note: Some(
+                        "ufw systemd unit is active; rule status unverified without root (check with: sudo ufw status)"
+                            .to_string(),
+                    ),
+                    fix_command,
+                };
+            }
+        }
     }
 
     if let Some(state) = run_ok("systemctl", &["is-active", "nftables"])
@@ -157,5 +310,33 @@ mod tests {
         assert!(is_virtual_interface_name("br-99aabb"));
         assert!(!is_virtual_interface_name("wlp194s0"));
         assert!(!is_virtual_interface_name("enp4s0"));
+    }
+
+    #[test]
+    fn parses_firewall_cmd_query_and_ufw_states_accurately() {
+        assert_eq!(parse_firewall_cmd_query(Some(0), "yes\n"), Some(true));
+        assert_eq!(parse_firewall_cmd_query(Some(1), "no\n"), Some(false));
+        assert_eq!(parse_firewall_cmd_query(Some(252), ""), None);
+        assert_eq!(parse_firewall_cmd_query(None, "no"), None);
+
+        assert_eq!(parse_ufw_conf("# comment\nENABLED=no\n"), Some(false));
+        assert_eq!(parse_ufw_conf("ENABLED=yes\n"), Some(true));
+        assert_eq!(parse_ufw_conf("# empty"), None);
+
+        let inactive = "Status: inactive\n";
+        assert_eq!(parse_ufw_status(inactive, 53317), (Some(false), None, None));
+
+        let active_closed = "Status: active\n\nTo Action From\n-- ------ ----\n22/tcp ALLOW Anywhere\n";
+        assert_eq!(
+            parse_ufw_status(active_closed, 53317),
+            (Some(true), Some(false), Some(false))
+        );
+
+        let active_open =
+            "Status: active\n\n53317/tcp ALLOW Anywhere\n53317/udp ALLOW Anywhere\n";
+        assert_eq!(
+            parse_ufw_status(active_open, 53317),
+            (Some(true), Some(true), Some(true))
+        );
     }
 }

@@ -91,9 +91,17 @@ fn redact_diagnostics(diag: &DiagnosticsReport) -> DiagnosticsReport {
             },
             FirewallStatus::Ufw {
                 active,
+                tcp_open,
+                udp_open,
+                rules_verified,
+                status_note,
                 fix_command,
             } => FirewallStatus::Ufw {
                 active: *active,
+                tcp_open: *tcp_open,
+                udp_open: *udp_open,
+                rules_verified: *rules_verified,
+                status_note: status_note.clone(),
                 fix_command: fix_command.clone(),
             },
             FirewallStatus::Nftables {
@@ -146,7 +154,15 @@ impl SystemInfo {
             } => format!(
                 "firewalld (active={active}, tcp_open={tcp_open:?}, udp_open={udp_open:?})"
             ),
-            FirewallStatus::Ufw { active, .. } => format!("ufw (active={active})"),
+            FirewallStatus::Ufw {
+                active,
+                tcp_open,
+                udp_open,
+                rules_verified,
+                ..
+            } => format!(
+                "ufw (active={active}, rules_verified={rules_verified}, tcp_open={tcp_open:?}, udp_open={udp_open:?})"
+            ),
             FirewallStatus::Nftables { active, .. } => format!("nftables (active={active})"),
             FirewallStatus::NoneDetected => "none detected".to_string(),
         }

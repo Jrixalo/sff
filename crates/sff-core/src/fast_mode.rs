@@ -8,22 +8,26 @@
 use crate::device_cert::DeviceIdentity;
 use crate::integrity::{
     ConflictPolicy, DestinationDecision, finalize_part, hash_file_blake3, part_path_for,
-    resolve_destination,
+    resolve_destination_blake3_with_reserved,
 };
 use crate::sidecar_tls::{
-    SidecarAuthConfig, authorize_sidecar_peer, bind_dual_stack_tcp, build_sidecar_tls_acceptor,
+    PinRateLimiter, SidecarAuthConfig, SidecarLimits, accept_sidecar_tls_with_timeout,
+    authorize_sidecar_peer_with_rate_limit, bind_dual_stack_tcp, build_sidecar_tls_acceptor,
     connect_sidecar_tls, extract_verified_client_fingerprint,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_FAST_PORT: u16 = 53319;
 pub const DEFAULT_STREAMS: usize = 4;
@@ -156,6 +160,10 @@ impl IntervalTracker {
         self.received = merged;
     }
 
+    fn has_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
     fn is_complete(&self, total_bytes: u64) -> bool {
         if !self.in_flight.is_empty() {
             return false;
@@ -172,6 +180,7 @@ enum ParallelSessionSlot {
         owner_fingerprint: String,
         part_path: Option<PathBuf>,
         final_path: Option<PathBuf>,
+        created_at: Instant,
     },
     Active(ParallelSession),
 }
@@ -187,6 +196,27 @@ impl ParallelSessionSlot {
             ParallelSessionSlot::Active(s) => s.part_path == part || s.final_path == final_path,
         }
     }
+
+    fn collect_claimed_paths(&self, out: &mut HashSet<PathBuf>) {
+        match self {
+            ParallelSessionSlot::Reserving {
+                part_path,
+                final_path,
+                ..
+            } => {
+                if let Some(p) = part_path {
+                    out.insert(p.clone());
+                }
+                if let Some(f) = final_path {
+                    out.insert(f.clone());
+                }
+            }
+            ParallelSessionSlot::Active(s) => {
+                out.insert(s.part_path.clone());
+                out.insert(s.final_path.clone());
+            }
+        }
+    }
 }
 
 struct ParallelSession {
@@ -199,6 +229,7 @@ struct ParallelSession {
     tracker: IntervalTracker,
     streams_seen: usize,
     finalizing: bool,
+    last_activity: Instant,
 }
 
 /// Sanitize a relative path received from a peer, rejecting traversal (`..`) and root prefixes.
@@ -267,18 +298,66 @@ fn walk_dir(abs: &Path, rel: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<
 
 pub struct RunningFastServer {
     pub port: u16,
+    cancel: CancellationToken,
     stop_tx: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningFastServer {
     pub async fn stop(mut self) {
+        self.cancel.cancel();
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+    }
+}
+
+async fn sweep_expired_sessions(
+    sessions: &Arc<Mutex<HashMap<String, ParallelSessionSlot>>>,
+    ttl: Duration,
+    force_all: bool,
+) {
+    let now = Instant::now();
+    let expired_parts: Vec<PathBuf> = {
+        let mut guard = sessions.lock().await;
+        let mut to_remove = Vec::new();
+        let mut parts = Vec::new();
+        for (sid, slot) in guard.iter() {
+            match slot {
+                ParallelSessionSlot::Active(s) => {
+                    if force_all
+                        || (!s.finalizing
+                            && !s.tracker.has_in_flight()
+                            && now.duration_since(s.last_activity) >= ttl)
+                    {
+                        to_remove.push(sid.clone());
+                        parts.push(s.part_path.clone());
+                    }
+                }
+                ParallelSessionSlot::Reserving {
+                    part_path,
+                    created_at,
+                    ..
+                } => {
+                    if force_all || now.duration_since(*created_at) >= ttl {
+                        to_remove.push(sid.clone());
+                        if let Some(p) = part_path {
+                            parts.push(p.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for sid in to_remove {
+            guard.remove(&sid);
+        }
+        parts
+    };
+    for part in expired_parts {
+        let _ = tokio::fs::remove_file(&part).await;
     }
 }
 
@@ -289,30 +368,84 @@ pub async fn start_fast_server(
     auth: SidecarAuthConfig,
     events_tx: mpsc::Sender<FastEvent>,
 ) -> Result<RunningFastServer> {
+    start_fast_server_with_limits(
+        port,
+        save_dir,
+        conflict_policy,
+        auth,
+        SidecarLimits::default(),
+        events_tx,
+    )
+    .await
+}
+
+pub async fn start_fast_server_with_limits(
+    port: u16,
+    save_dir: PathBuf,
+    conflict_policy: ConflictPolicy,
+    auth: SidecarAuthConfig,
+    limits: SidecarLimits,
+    events_tx: mpsc::Sender<FastEvent>,
+) -> Result<RunningFastServer> {
     tokio::fs::create_dir_all(&save_dir).await?;
     let listener = bind_dual_stack_tcp(port).await?;
     let bound_port = listener.local_addr()?.port();
     let acceptor = build_sidecar_tls_acceptor(&auth.identity)?;
     let (stop_tx, mut stop_rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
     let sessions: Arc<Mutex<HashMap<String, ParallelSessionSlot>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let conn_limit = Arc::new(Semaphore::new(limits.max_concurrent_connections.max(1)));
+    let pin_limiter = Arc::new(PinRateLimiter::new(
+        limits.max_pin_failures,
+        limits.pin_lockout_window,
+    ));
+    let limits = Arc::new(limits);
 
+    let cancel_loop = cancel.clone();
     let task = tokio::spawn(async move {
+        let mut child_tasks = tokio::task::JoinSet::new();
+        let sweep_period = (limits.session_ttl / 2)
+            .max(Duration::from_millis(50))
+            .min(Duration::from_secs(30));
+        let mut sweep_interval = tokio::time::interval(sweep_period);
+        sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
+                _ = cancel_loop.cancelled() => break,
+                _ = sweep_interval.tick() => {
+                    sweep_expired_sessions(&sessions, limits.session_ttl, false).await;
+                }
+                _ = child_tasks.join_next(), if !child_tasks.is_empty() => {}
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
+                    let Ok((stream, peer_addr)) = accepted else {
+                        continue;
+                    };
+                    let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                        tracing::warn!("sff-v1 connection limit reached; rejecting {}", peer_addr.ip());
+                        drop(stream);
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
                     let acceptor = acceptor.clone();
                     let save_dir = save_dir.clone();
                     let auth = auth.clone();
+                    let limits = limits.clone();
+                    let pin_limiter = pin_limiter.clone();
                     let sessions = sessions.clone();
                     let tx = events_tx.clone();
-                    tokio::spawn(async move {
-                        let tls_stream = match acceptor.accept(stream).await {
+                    let peer_ip = peer_addr.ip();
+                    child_tasks.spawn(async move {
+                        let _permit = permit;
+                        let tls_stream = match accept_sidecar_tls_with_timeout(
+                            &acceptor,
+                            stream,
+                            limits.handshake_timeout,
+                        )
+                        .await
+                        {
                             Ok(s) => s,
                             Err(err) => {
                                 tracing::warn!("sff-v1 mTLS handshake rejected: {err:#}");
@@ -321,9 +454,12 @@ pub async fn start_fast_server(
                         };
                         if let Err(err) = handle_fast_conn(
                             tls_stream,
+                            peer_ip,
                             &save_dir,
                             conflict_policy,
                             &auth,
+                            &limits,
+                            &pin_limiter,
                             sessions,
                             tx,
                         )
@@ -335,10 +471,14 @@ pub async fn start_fast_server(
                 }
             }
         }
+        child_tasks.abort_all();
+        while child_tasks.join_next().await.is_some() {}
+        sweep_expired_sessions(&sessions, limits.session_ttl, true).await;
     });
 
     Ok(RunningFastServer {
         port: bound_port,
+        cancel,
         stop_tx: Some(stop_tx),
         task: Some(task),
     })
@@ -357,10 +497,15 @@ async fn write_ack<W: AsyncWrite + Unpin>(w: &mut W, ok: bool, status: &str) -> 
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
+    timeout: Duration,
 ) -> Result<Option<String>> {
     let mut buf = Vec::new();
-    let mut limited = reader.take((max_bytes + 1) as u64);
-    let n = limited.read_until(b'\n', &mut buf).await?;
+    let n = tokio::time::timeout(
+        timeout,
+        reader.take((max_bytes + 1) as u64).read_until(b'\n', &mut buf),
+    )
+    .await
+    .with_context(|| format!("sff-v1 header read timed out after {timeout:?}"))??;
     if n == 0 {
         return Ok(None);
     }
@@ -371,18 +516,24 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     Ok(Some(s))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_fast_conn(
     stream: localsend::tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    peer_ip: IpAddr,
     save_dir: &Path,
     conflict_policy: ConflictPolicy,
     auth: &SidecarAuthConfig,
+    limits: &SidecarLimits,
+    pin_limiter: &PinRateLimiter,
     sessions: Arc<Mutex<HashMap<String, ParallelSessionSlot>>>,
     events_tx: mpsc::Sender<FastEvent>,
 ) -> Result<()> {
     let verified_fp = extract_verified_client_fingerprint(&stream)?;
     let (r, mut w) = tokio::io::split(stream);
     let mut reader = BufReader::new(r);
-    let Some(line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES).await? else {
+    let max_hdr = MAX_HEADER_LINE_BYTES.max(limits.max_text_bytes.saturating_add(4096));
+    let Some(line) = read_bounded_line(&mut reader, max_hdr, limits.header_read_timeout).await?
+    else {
         return Ok(());
     };
     let header: FastHeader = serde_json::from_str(line.trim()).context("invalid sff-v1 header")?;
@@ -393,11 +544,26 @@ async fn handle_fast_conn(
             body,
             pin,
         } => {
-            if let Err(code) =
-                authorize_sidecar_peer(auth, &verified_fp, pin.as_deref(), save_dir).await
+            if let Err(code) = authorize_sidecar_peer_with_rate_limit(
+                auth,
+                pin_limiter,
+                peer_ip,
+                &verified_fp,
+                pin.as_deref(),
+                save_dir,
+            )
+            .await
             {
                 write_ack(&mut w, false, code).await?;
                 anyhow::bail!("sff-v1 text rejected: {code}");
+            }
+            if body.len() > limits.max_text_bytes {
+                write_ack(&mut w, false, "text_too_large").await?;
+                anyhow::bail!(
+                    "sff-v1 text payload {} bytes exceeds limit {}",
+                    body.len(),
+                    limits.max_text_bytes
+                );
             }
             let _ = events_tx.send(FastEvent::Text { sender_alias, body }).await;
             write_ack(&mut w, true, "ok").await?;
@@ -409,17 +575,33 @@ async fn handle_fast_conn(
             blake3_expected,
             pin,
         } => {
-            let dest_root =
-                match authorize_sidecar_peer(auth, &verified_fp, pin.as_deref(), save_dir).await {
-                    Ok(dir) => dir,
-                    Err(code) => {
-                        write_ack(&mut w, false, code).await?;
-                        anyhow::bail!("sff-v1 parallel init rejected: {code}");
-                    }
-                };
+            let dest_root = match authorize_sidecar_peer_with_rate_limit(
+                auth,
+                pin_limiter,
+                peer_ip,
+                &verified_fp,
+                pin.as_deref(),
+                save_dir,
+            )
+            .await
+            {
+                Ok(dir) => dir,
+                Err(code) => {
+                    write_ack(&mut w, false, code).await?;
+                    anyhow::bail!("sff-v1 parallel init rejected: {code}");
+                }
+            };
             if session_id.trim().is_empty() {
                 write_ack(&mut w, false, "invalid_session").await?;
                 anyhow::bail!("empty sff-v1 session_id");
+            }
+            if total_bytes > limits.max_file_bytes {
+                write_ack(&mut w, false, "file_too_large").await?;
+                anyhow::bail!(
+                    "sff-v1 parallel file size {} exceeds limit {}",
+                    total_bytes,
+                    limits.max_file_bytes
+                );
             }
             let rel = sanitize_rel_path(&file_name)?;
 
@@ -436,19 +618,44 @@ async fn handle_fast_conn(
                         owner_fingerprint: verified_fp.clone(),
                         part_path: None,
                         final_path: None,
+                        created_at: Instant::now(),
                     },
                 );
             }
 
-            let init_res: Result<(PathBuf, PathBuf)> = async {
+            enum InitOutcome {
+                SkipIdentical,
+                Ready {
+                    part_path: PathBuf,
+                    final_path: PathBuf,
+                },
+            }
+
+            let init_res: Result<InitOutcome> = async {
                 let candidate = dest_root.join(&rel);
-                let final_path =
-                    match resolve_destination(&candidate, None, Some(total_bytes), conflict_policy)
-                        .await?
-                    {
-                        DestinationDecision::WriteTo(p) => p,
-                        DestinationDecision::SkipIdentical { existing, .. } => existing,
-                    };
+                let mut reserved = HashSet::new();
+                {
+                    let guard = sessions.lock().await;
+                    for (sid, slot) in guard.iter() {
+                        if sid != &session_id {
+                            slot.collect_claimed_paths(&mut reserved);
+                        }
+                    }
+                }
+                let final_path = match resolve_destination_blake3_with_reserved(
+                    &candidate,
+                    Some(&blake3_expected),
+                    Some(total_bytes),
+                    conflict_policy,
+                    &reserved,
+                )
+                .await?
+                {
+                    DestinationDecision::SkipIdentical { .. } => {
+                        return Ok(InitOutcome::SkipIdentical);
+                    }
+                    DestinationDecision::WriteTo(p) => p,
+                };
                 let part_path = part_path_for(&final_path);
 
                 // Atomically reserve part_path/final_path before touching the filesystem.
@@ -488,15 +695,30 @@ async fn handle_fast_conn(
                     return Err(err.into());
                 }
                 drop(f);
-                Ok((part_path, final_path))
+                Ok(InitOutcome::Ready {
+                    part_path,
+                    final_path,
+                })
             }
             .await;
 
             let (part_path, final_path) = match init_res {
-                Ok(paths) => paths,
+                Ok(InitOutcome::SkipIdentical) => {
+                    sessions.lock().await.remove(&session_id);
+                    write_ack(&mut w, true, "skip_identical").await?;
+                    return Ok(());
+                }
+                Ok(InitOutcome::Ready {
+                    part_path,
+                    final_path,
+                }) => (part_path, final_path),
                 Err(err) => {
                     sessions.lock().await.remove(&session_id);
-                    let code = if err.to_string() == "path_in_use" {
+                    let code = if err.to_string() == "path_in_use"
+                        || err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+                    {
                         "path_in_use"
                     } else {
                         "init_failed"
@@ -559,6 +781,7 @@ async fn handle_fast_conn(
                         tracker: IntervalTracker::default(),
                         streams_seen: 0,
                         finalizing: false,
+                        last_activity: Instant::now(),
                     }),
                 );
             }
@@ -601,6 +824,7 @@ async fn handle_fast_conn(
                     write_ack(&mut w, false, code).await?;
                     anyhow::bail!("chunk rejected ({code}) for session {session_id}");
                 }
+                s.last_activity = Instant::now();
                 s.part_path.clone()
             };
 
@@ -615,7 +839,12 @@ async fn handle_fast_conn(
                 let mut buf = vec![0u8; BUF_SIZE];
                 while remaining > 0 {
                     let want = remaining.min(buf.len() as u64) as usize;
-                    let n = reader.read(&mut buf[..want]).await?;
+                    let n = tokio::time::timeout(
+                        limits.body_idle_timeout,
+                        reader.read(&mut buf[..want]),
+                    )
+                    .await
+                    .context("sff-v1 chunk read timed out")??;
                     if n == 0 {
                         anyhow::bail!("unexpected EOF in sff-v1 chunk");
                     }
@@ -631,6 +860,7 @@ async fn handle_fast_conn(
                 let mut guard = sessions.lock().await;
                 if let Some(ParallelSessionSlot::Active(s)) = guard.get_mut(&session_id) {
                     s.tracker.abort(offset, len);
+                    s.last_activity = Instant::now();
                 }
                 return Err(err);
             }
@@ -641,6 +871,7 @@ async fn handle_fast_conn(
                 {
                     s.tracker.finish(offset, len);
                     s.streams_seen += 1;
+                    s.last_activity = Instant::now();
                     if s.tracker.is_complete(s.total_bytes) {
                         s.finalizing = true;
                         true
@@ -690,43 +921,101 @@ async fn handle_fast_conn(
         FastHeader::Batch {
             file_count, pin, ..
         } => {
-            let dest_root =
-                match authorize_sidecar_peer(auth, &verified_fp, pin.as_deref(), save_dir).await {
-                    Ok(dir) => dir,
-                    Err(code) => {
-                        write_ack(&mut w, false, code).await?;
-                        anyhow::bail!("sff-v1 batch rejected: {code}");
-                    }
-                };
+            let dest_root = match authorize_sidecar_peer_with_rate_limit(
+                auth,
+                pin_limiter,
+                peer_ip,
+                &verified_fp,
+                pin.as_deref(),
+                save_dir,
+            )
+            .await
+            {
+                Ok(dir) => dir,
+                Err(code) => {
+                    write_ack(&mut w, false, code).await?;
+                    anyhow::bail!("sff-v1 batch rejected: {code}");
+                }
+            };
+            if file_count > limits.max_batch_files {
+                write_ack(&mut w, false, "batch_too_large").await?;
+                anyhow::bail!(
+                    "sff-v1 batch file_count {} exceeds limit {}",
+                    file_count,
+                    limits.max_batch_files
+                );
+            }
+            write_ack(&mut w, true, "ready").await?;
+
             for _ in 0..file_count {
-                let Some(meta_line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES).await?
+                let Some(meta_line) = read_bounded_line(
+                    &mut reader,
+                    MAX_HEADER_LINE_BYTES,
+                    limits.header_read_timeout,
+                )
+                .await?
                 else {
                     anyhow::bail!("unexpected EOF reading batch metadata");
                 };
                 let entry: BatchFileEntry =
                     serde_json::from_str(meta_line.trim()).context("invalid batch entry JSON")?;
+                if entry.size > limits.max_file_bytes {
+                    write_ack(&mut w, false, "file_too_large").await?;
+                    anyhow::bail!(
+                        "batch file size {} exceeds limit {}",
+                        entry.size,
+                        limits.max_file_bytes
+                    );
+                }
                 let rel = sanitize_rel_path(&entry.rel_path)?;
                 let candidate = dest_root.join(&rel);
-                if let Some(parent) = candidate.parent() {
+                let mut reserved = HashSet::new();
+                {
+                    let guard = sessions.lock().await;
+                    for slot in guard.values() {
+                        slot.collect_claimed_paths(&mut reserved);
+                    }
+                }
+                let final_path = match resolve_destination_blake3_with_reserved(
+                    &candidate,
+                    Some(&entry.blake3_expected),
+                    Some(entry.size),
+                    conflict_policy,
+                    &reserved,
+                )
+                .await
+                {
+                    Ok(DestinationDecision::SkipIdentical { .. }) => {
+                        write_ack(&mut w, true, "skip_identical").await?;
+                        continue;
+                    }
+                    Ok(DestinationDecision::WriteTo(p)) => p,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        write_ack(&mut w, false, "path_in_use").await?;
+                        anyhow::bail!("batch destination currently in use: {err}");
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                if let Some(parent) = final_path.parent() {
                     tokio::fs::create_dir_all(parent).await?;
                 }
-                let final_path =
-                    match resolve_destination(&candidate, None, Some(entry.size), conflict_policy)
-                        .await?
-                    {
-                        DestinationDecision::WriteTo(p) => p,
-                        DestinationDecision::SkipIdentical { existing, .. } => existing,
-                    };
                 let part_path = part_path_for(&final_path);
                 let mut file = tokio::fs::File::create(&part_path).await?;
+                write_ack(&mut w, true, "ready").await?;
+
                 let mut remaining = entry.size;
                 let mut buf = vec![0u8; BUF_SIZE];
                 while remaining > 0 {
                     let want = remaining.min(buf.len() as u64) as usize;
-                    let n = reader.read(&mut buf[..want]).await?;
+                    let n = tokio::time::timeout(
+                        limits.body_idle_timeout,
+                        reader.read(&mut buf[..want]),
+                    )
+                    .await
+                    .context("sff-v1 batch file read timed out")??;
                     if n == 0 {
                         let _ = tokio::fs::remove_file(&part_path).await;
-                        anyhow::bail!("unexpected EOF reading batch file {}", entry.rel_path);
+                        anyhow::bail!("unexpected EOF reading batch file");
                     }
                     file.write_all(&buf[..n]).await?;
                     remaining -= n as u64;
@@ -738,18 +1027,24 @@ async fn handle_fast_conn(
                 if !digest.blake3_hex.eq_ignore_ascii_case(&entry.blake3_expected) {
                     let _ = tokio::fs::remove_file(&part_path).await;
                     write_ack(&mut w, false, "blake3_mismatch").await?;
-                    anyhow::bail!("BLAKE3 mismatch on batch file {}", entry.rel_path);
+                    anyhow::bail!("BLAKE3 mismatch on batch file");
                 }
                 finalize_part(&part_path, &final_path).await?;
+                let sanitized_rel = final_path
+                    .strip_prefix(&dest_root)
+                    .unwrap_or(&final_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 let _ = events_tx
                     .send(FastEvent::FileSaved {
-                        rel_path: entry.rel_path,
+                        rel_path: sanitized_rel,
                         path: final_path,
                         bytes: entry.size,
                         blake3_hex: digest.blake3_hex,
                         streams: 1,
                     })
                     .await;
+                write_ack(&mut w, true, "ok").await?;
             }
             write_ack(&mut w, true, "ok").await?;
         }
@@ -759,7 +1054,9 @@ async fn handle_fast_conn(
 }
 
 async fn read_ack<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<FastAck> {
-    let Some(line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await? else {
+    let Some(line) =
+        read_bounded_line(reader, MAX_HEADER_LINE_BYTES, Duration::from_secs(60)).await?
+    else {
         anyhow::bail!("server closed without ack");
     };
     serde_json::from_str(line.trim()).context("invalid fast ack")
@@ -831,13 +1128,13 @@ pub async fn send_file_parallel(
         if !ack.ok {
             anyhow::bail!("parallel init failed: {}", ack.status);
         }
-        if ack.status == "done" {
+        if ack.status == "done" || ack.status == "skip_identical" {
             return Ok((0, 0));
         }
     }
 
     let chunk_span = total_bytes.div_ceil(stream_count as u64);
-    let mut handles = Vec::new();
+    let mut workers = tokio::task::JoinSet::new();
     let mut actual_streams = 0usize;
     let id_shared = Arc::new(identity.clone());
     let fp_owned = expected_fingerprint.map(str::to_string);
@@ -854,7 +1151,7 @@ pub async fn send_file_parallel(
         let id_c = id_shared.clone();
         let fp_c = fp_owned.clone();
 
-        handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             let conn = connect_sidecar_tls(&addr_s, &id_c, fp_c.as_deref()).await?;
             let (r, mut w) = tokio::io::split(conn);
             let mut reader = BufReader::new(r);
@@ -884,16 +1181,29 @@ pub async fn send_file_parallel(
                 anyhow::bail!("chunk failed: {}", ack.status);
             }
             Ok::<(), anyhow::Error>(())
-        }));
+        });
     }
 
-    for h in handles {
-        h.await??;
+    while let Some(res) = workers.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                workers.abort_all();
+                while workers.join_next().await.is_some() {}
+                return Err(err);
+            }
+            Err(join_err) => {
+                workers.abort_all();
+                while workers.join_next().await.is_some() {}
+                return Err(join_err.into());
+            }
+        }
     }
     Ok((total_bytes, actual_streams))
 }
 
-/// Send one or more files/directories batched over a single mTLS `sff-v1` TCP stream.
+/// Send one or more files/directories batched over a single mTLS `sff-v1` TCP stream,
+/// with per-file `SkipIdentical` negotiation and verification acks.
 pub async fn send_batch_fast(
     identity: &DeviceIdentity,
     addr: &str,
@@ -912,7 +1222,14 @@ pub async fn send_batch_fast(
         pin: pin.map(str::to_string),
     })?;
     w.write_all(format!("{hdr}\n").as_bytes()).await?;
+    w.flush().await?;
 
+    let init_ack = read_ack(&mut reader).await?;
+    if !init_ack.ok {
+        anyhow::bail!("batch init rejected: {}", init_ack.status);
+    }
+
+    let mut files_transferred = 0usize;
     let mut total_bytes = 0u64;
     let mut buf = vec![0u8; BUF_SIZE];
     for (abs, rel) in entries {
@@ -923,24 +1240,42 @@ pub async fn send_batch_fast(
             blake3_expected: digest.blake3_hex,
         })?;
         w.write_all(format!("{meta}\n").as_bytes()).await?;
+        w.flush().await?;
+
+        let file_ready = read_ack(&mut reader).await?;
+        if !file_ready.ok {
+            anyhow::bail!("batch file '{}' rejected: {}", rel, file_ready.status);
+        }
+        if file_ready.status == "skip_identical" {
+            continue;
+        }
 
         let mut file = tokio::fs::File::open(abs).await?;
-        loop {
-            let n = file.read(&mut buf).await?;
+        let mut remaining = digest.bytes;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = file.read(&mut buf[..want]).await?;
             if n == 0 {
-                break;
+                anyhow::bail!("unexpected EOF reading batch file '{}'", abs.display());
             }
             w.write_all(&buf[..n]).await?;
+            remaining -= n as u64;
         }
+        w.flush().await?;
+
+        let file_done = read_ack(&mut reader).await?;
+        if !file_done.ok {
+            anyhow::bail!("batch file '{}' failed: {}", rel, file_done.status);
+        }
+        files_transferred += 1;
         total_bytes += digest.bytes;
     }
-    w.flush().await?;
 
     let ack = read_ack(&mut reader).await?;
     if !ack.ok {
         anyhow::bail!("batch transfer failed: {}", ack.status);
     }
-    Ok((entries.len(), total_bytes))
+    Ok((files_transferred, total_bytes))
 }
 
 #[cfg(test)]

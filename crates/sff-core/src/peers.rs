@@ -1,7 +1,9 @@
+use crate::integrity::{write_atomic_bytes_async, write_atomic_bytes_sync};
 use anyhow::{Context, Result};
 use localsend::model::discovery::ProtocolType;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -49,6 +51,9 @@ pub fn parse_peer_addr(input: &str, default_port: u16) -> Result<(String, u16)> 
         let (host, tail) = rest
             .split_once(']')
             .context("unclosed '[' in IPv6 address")?;
+        if host.trim().is_empty() {
+            anyhow::bail!("empty host in bracketed peer address");
+        }
         if tail.is_empty() {
             return Ok((host.to_string(), default_port));
         }
@@ -64,11 +69,51 @@ pub fn parse_peer_addr(input: &str, default_port: u16) -> Result<(String, u16)> 
     }
 
     if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.trim().is_empty() {
+            anyhow::bail!("empty host in peer address '{trimmed}'");
+        }
         let port = port_str.parse::<u16>().context("invalid port number")?;
         return Ok((host.to_string(), port));
     }
 
     Ok((trimmed.to_string(), default_port))
+}
+
+/// Resolve an IPv6 link-local interface-name scope (`fe80::1%wlp194s0`) to a numeric
+/// interface index (`fe80::1%3`) compatible with LocalSend's `TargetUrl` scoped host encoder.
+pub fn resolve_scoped_ipv6_host(host: &str) -> Result<String> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let Some((addr_part, zone)) = trimmed.split_once('%') else {
+        return Ok(trimmed.to_string());
+    };
+    if addr_part.parse::<Ipv6Addr>().is_err() {
+        return Ok(trimmed.to_string());
+    }
+    if zone.parse::<u32>().is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    if zone.is_empty() || zone.contains('/') || zone.contains('\0') || zone.contains("..") {
+        anyhow::bail!("invalid IPv6 scope interface name '{zone}'");
+    }
+
+    // Prefer Linux sysfs `ifindex` (no unsafe FFI required), falling back to `if_addrs`.
+    let sysfs_path = format!("/sys/class/net/{zone}/ifindex");
+    if let Ok(raw) = fs::read_to_string(&sysfs_path)
+        && let Ok(idx) = raw.trim().parse::<u32>()
+        && idx > 0
+    {
+        return Ok(format!("{addr_part}%{idx}"));
+    }
+
+    if let Ok(addrs) = if_addrs::get_if_addrs()
+        && let Some(iface) = addrs.into_iter().find(|i| i.name == zone)
+        && let Some(idx) = iface.index
+        && idx > 0
+    {
+        return Ok(format!("{addr_part}%{idx}"));
+    }
+
+    anyhow::bail!("could not resolve IPv6 scope interface '{zone}' to a numeric index")
 }
 
 impl PeerStore {
@@ -92,13 +137,29 @@ impl PeerStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let json = serde_json::to_vec_pretty(self)?;
+        write_atomic_bytes_sync(path, &json)
+            .with_context(|| format!("failed to save {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Snapshot the serialized store so async callers can persist via `spawn_blocking`
+    /// after releasing the async `Mutex`.
+    pub fn snapshot_for_save(&self) -> Result<Option<(PathBuf, Vec<u8>)>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let json = serde_json::to_vec_pretty(self)?;
+        Ok(Some((path.clone(), json)))
+    }
+
+    /// Persist a snapshot produced by [`Self::snapshot_for_save`] without blocking Tokio workers.
+    pub async fn persist_snapshot(snapshot: Option<(PathBuf, Vec<u8>)>) -> Result<()> {
+        if let Some((path, data)) = snapshot {
+            write_atomic_bytes_async(path.clone(), data)
+                .await
+                .with_context(|| format!("failed to save {}", path.display()))?;
         }
-        let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, path)?;
         Ok(())
     }
 
@@ -312,25 +373,41 @@ impl PeerStore {
         default_dir.to_path_buf()
     }
 
-    /// Resolve a peer by exact alias (case-insensitive), fingerprint prefix, or IP match.
+    /// Resolve a peer by exact alias (case-insensitive), exact IP, or an unambiguous
+    /// fingerprint prefix of at least 8 characters. Empty or ambiguous queries return `None`.
     pub fn resolve(&self, target: &str) -> Option<&PeerRecord> {
         let q = target.trim();
+        if q.is_empty() {
+            return None;
+        }
         let q_lower = q.to_lowercase();
-        self.peers
-            .iter()
-            .find(|p| p.alias.to_lowercase() == q_lower)
-            .or_else(|| {
-                self.peers.iter().find(|p| {
-                    p.ip == q
-                        || p.fingerprint.as_deref().is_some_and(|fp| {
-                            fp.len() >= 8 && fp.to_lowercase().starts_with(&q_lower)
-                        })
-                })
-            })
+        if let Some(peer) = self.peers.iter().find(|p| p.alias.to_lowercase() == q_lower) {
+            return Some(peer);
+        }
+        if let Some(peer) = self.peers.iter().find(|p| p.ip == q) {
+            return Some(peer);
+        }
+        if q_lower.len() < 8 {
+            return None;
+        }
+        let mut matches = self.peers.iter().filter(|p| {
+            p.fingerprint
+                .as_deref()
+                .is_some_and(|fp| fp.to_lowercase().starts_with(&q_lower))
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            // Ambiguous fingerprint prefix: refuse to guess an unintended peer.
+            return None;
+        }
+        Some(first)
     }
 
     fn find_mut(&mut self, target: &str) -> Option<&mut PeerRecord> {
         let q = target.trim();
+        if q.is_empty() {
+            return None;
+        }
         let q_lower = q.to_lowercase();
         if let Some(idx) = self
             .peers
@@ -339,11 +416,25 @@ impl PeerStore {
         {
             return Some(&mut self.peers[idx]);
         }
-        self.peers.iter_mut().find(|p| {
-            p.fingerprint
-                .as_deref()
-                .is_some_and(|fp| fp.len() >= 8 && fp.to_lowercase().starts_with(&q_lower))
-        })
+        if q_lower.len() < 8 {
+            return None;
+        }
+        let matching_indices: Vec<usize> = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| {
+                p.fingerprint
+                    .as_deref()
+                    .is_some_and(|fp| fp.to_lowercase().starts_with(&q_lower))
+                    .then_some(idx)
+            })
+            .collect();
+        if matching_indices.len() == 1 {
+            Some(&mut self.peers[matching_indices[0]])
+        } else {
+            None
+        }
     }
 }
 
@@ -562,5 +653,67 @@ mod tests {
             store.resolve("Workstation").unwrap().fingerprint.as_deref(),
             Some("1111222233334444")
         );
+    }
+
+    #[test]
+    fn issue_13_rejects_empty_short_ambiguous_queries_and_empty_hosts() {
+        assert!(parse_peer_addr("", 53317).is_err());
+        assert!(parse_peer_addr(":53317", 53317).is_err());
+        assert!(parse_peer_addr("[]:53317", 53317).is_err());
+
+        let mut store = PeerStore::default();
+        store.upsert(PeerRecord {
+            alias: "Alpha".into(),
+            fingerprint: Some("AABBCCDD11111111".into()),
+            ip: "192.168.0.10".into(),
+            port: 53317,
+            protocol: ProtocolType::Https,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+        store.upsert(PeerRecord {
+            alias: "Beta".into(),
+            fingerprint: Some("AABBCCDD22222222".into()),
+            ip: "192.168.0.11".into(),
+            port: 53317,
+            protocol: ProtocolType::Https,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+
+        // Empty or <8 char prefix must not match.
+        assert!(store.resolve("").is_none());
+        assert!(store.resolve("   ").is_none());
+        assert!(store.resolve("a").is_none());
+        assert!(store.resolve("AABBCCD").is_none());
+        assert!(!store.unpin(""));
+        assert!(!store.untrust("a"));
+
+        // Ambiguous 8-char prefix matching two peers must return None.
+        assert!(store.resolve("AABBCCDD").is_none());
+        assert!(!store.unpin("AABBCCDD"));
+
+        // Unambiguous 9+ char prefix resolves cleanly.
+        assert_eq!(store.resolve("AABBCCDD1").unwrap().alias, "Alpha");
+        assert_eq!(store.resolve("AABBCCDD2").unwrap().alias, "Beta");
+    }
+
+    #[test]
+    fn resolves_loopback_scoped_ipv6_interface_name_to_numeric_index() {
+        assert_eq!(resolve_scoped_ipv6_host("192.168.0.1").unwrap(), "192.168.0.1");
+        assert_eq!(resolve_scoped_ipv6_host("fe80::1%3").unwrap(), "fe80::1%3");
+        let resolved = resolve_scoped_ipv6_host("fe80::1%lo").unwrap();
+        let (addr, idx) = resolved.split_once('%').unwrap();
+        assert_eq!(addr, "fe80::1");
+        assert!(idx.parse::<u32>().unwrap() > 0);
+        assert!(resolve_scoped_ipv6_host("fe80::1%../etc").is_err());
     }
 }

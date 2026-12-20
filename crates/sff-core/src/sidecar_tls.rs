@@ -2,7 +2,7 @@
 //! (`resume` on port 53318 and `sff-v1` fast mode on port 53319).
 
 use crate::device_cert::DeviceIdentity;
-use crate::peers::PeerStore;
+use crate::peers::{PeerStore, resolve_scoped_ipv6_host};
 use anyhow::{Context, Result};
 use localsend::crypto::cert::{fingerprint_from_cert_der, verify_cert_from_der};
 use localsend::socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -17,12 +17,140 @@ use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, OtherError, RootCertStore,
     SignatureScheme,
 };
+use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
-use std::net::{Ipv6Addr, SocketAddrV6};
+use std::net::{IpAddr, Ipv6Addr, SocketAddrV6};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+
+/// Resource limits, timeouts, and brute-force protection for experimental SFF sidecars.
+#[derive(Debug, Clone)]
+pub struct SidecarLimits {
+    pub handshake_timeout: Duration,
+    pub header_read_timeout: Duration,
+    pub body_idle_timeout: Duration,
+    pub max_concurrent_connections: usize,
+    pub session_ttl: Duration,
+    pub max_file_bytes: u64,
+    pub max_batch_files: usize,
+    pub max_text_bytes: usize,
+    pub max_pin_failures: u32,
+    pub pin_lockout_window: Duration,
+}
+
+impl Default for SidecarLimits {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Duration::from_secs(10),
+            header_read_timeout: Duration::from_secs(15),
+            body_idle_timeout: Duration::from_secs(60),
+            max_concurrent_connections: 64,
+            session_ttl: Duration::from_secs(15 * 60),
+            max_file_bytes: 100 * 1024 * 1024 * 1024, // 100 GiB
+            max_batch_files: 10_000,
+            max_text_bytes: 1024 * 1024, // 1 MiB
+            max_pin_failures: 5,
+            pin_lockout_window: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PinAttemptState {
+    failures: u32,
+    window_start: Instant,
+    locked_until: Option<Instant>,
+}
+
+/// Per-IP PIN brute-force rate limiter for sidecar listeners.
+#[derive(Debug)]
+pub struct PinRateLimiter {
+    max_failures: u32,
+    window: Duration,
+    attempts: StdMutex<HashMap<IpAddr, PinAttemptState>>,
+}
+
+impl PinRateLimiter {
+    pub fn new(max_failures: u32, window: Duration) -> Self {
+        Self {
+            max_failures: max_failures.max(1),
+            window,
+            attempts: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// Verify `supplied_pin` against `expected_pin`, enforcing per-IP lockout after repeated failures.
+    pub fn verify(
+        &self,
+        peer_ip: IpAddr,
+        expected_pin: &str,
+        supplied_pin: Option<&str>,
+    ) -> std::result::Result<(), &'static str> {
+        let now = Instant::now();
+        let mut guard = self.attempts.lock().unwrap();
+
+        if guard.len() >= 4096 {
+            guard.retain(|_, st| {
+                st.locked_until.is_some_and(|until| until > now)
+                    || now.duration_since(st.window_start) < self.window
+            });
+        }
+
+        if let Some(st) = guard.get(&peer_ip)
+            && st.locked_until.is_some_and(|until| until > now)
+        {
+            return Err("pin_rate_limited");
+        }
+
+        if pin_matches(expected_pin, supplied_pin) {
+            guard.remove(&peer_ip);
+            return Ok(());
+        }
+
+        let entry = guard.entry(peer_ip).or_insert(PinAttemptState {
+            failures: 0,
+            window_start: now,
+            locked_until: None,
+        });
+        if now.duration_since(entry.window_start) >= self.window {
+            entry.failures = 0;
+            entry.window_start = now;
+            entry.locked_until = None;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= self.max_failures {
+            entry.locked_until = Some(now + self.window);
+            return Err("pin_rate_limited");
+        }
+        Err("invalid_pin")
+    }
+}
+
+/// Accept a sidecar mTLS connection bounded by `handshake_timeout`.
+pub async fn accept_sidecar_tls_with_timeout(
+    acceptor: &TlsAcceptor,
+    stream: TcpStream,
+    handshake_timeout: Duration,
+) -> Result<server::TlsStream<TcpStream>> {
+    match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => Ok(tls),
+        Ok(Err(err)) => Err(err).context("sidecar mTLS handshake failed"),
+        Err(_) => anyhow::bail!("sidecar mTLS handshake timed out after {handshake_timeout:?}"),
+    }
+}
+
+fn resolve_sidecar_addr(addr: &str) -> Result<String> {
+    if let Some(rest) = addr.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let resolved = resolve_scoped_ipv6_host(host)?;
+        return Ok(format!("[{resolved}]{tail}"));
+    }
+    Ok(addr.to_string())
+}
 
 /// Authentication and authorization configuration shared by SFF mTLS sidecars.
 #[derive(Clone)]
@@ -262,22 +390,26 @@ pub fn build_sidecar_tls_connector(
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
-/// Connect to an SFF sidecar over TCP + mTLS, enforcing optional SHA-256 server fingerprint pinning.
+/// Connect to an SFF sidecar over TCP + mTLS, enforcing optional SHA-256 server fingerprint pinning
+/// and bounded connect/handshake timeouts.
 pub async fn connect_sidecar_tls(
     addr: &str,
     identity: &DeviceIdentity,
     expected_fingerprint: Option<&str>,
 ) -> Result<client::TlsStream<TcpStream>> {
-    let stream = TcpStream::connect(addr)
+    let resolved_addr = resolve_sidecar_addr(addr)?;
+    let connect_timeout = Duration::from_secs(10);
+    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&resolved_addr))
         .await
-        .with_context(|| format!("failed to connect to sidecar at {addr}"))?;
+        .with_context(|| format!("timed out connecting to sidecar at {resolved_addr}"))?
+        .with_context(|| format!("failed to connect to sidecar at {resolved_addr}"))?;
     let _ = stream.set_nodelay(true);
     let connector = build_sidecar_tls_connector(identity, expected_fingerprint)?;
     let server_name = ServerName::try_from("sff.local").expect("valid static server name");
-    connector
-        .connect(server_name, stream)
+    tokio::time::timeout(connect_timeout, connector.connect(server_name, stream))
         .await
-        .with_context(|| format!("mTLS handshake failed with sidecar at {addr}"))
+        .with_context(|| format!("mTLS handshake timed out with sidecar at {resolved_addr}"))?
+        .with_context(|| format!("mTLS handshake failed with sidecar at {resolved_addr}"))
 }
 
 /// Extract the uppercase SHA-256 fingerprint of the mTLS-verified client certificate.
@@ -322,6 +454,30 @@ pub async fn authorize_sidecar_peer(
         return Err("invalid_pin");
     }
 
+    authorize_sidecar_trust(auth, verified_fingerprint, default_save_dir).await
+}
+
+/// Enforce rate-limited PIN + mTLS trust/auto-accept policy and resolve the target save directory.
+pub async fn authorize_sidecar_peer_with_rate_limit(
+    auth: &SidecarAuthConfig,
+    pin_limiter: &PinRateLimiter,
+    peer_ip: IpAddr,
+    verified_fingerprint: &str,
+    supplied_pin: Option<&str>,
+    default_save_dir: &Path,
+) -> std::result::Result<PathBuf, &'static str> {
+    if let Some(expected_pin) = auth.pin.as_deref() {
+        pin_limiter.verify(peer_ip, expected_pin, supplied_pin)?;
+    }
+
+    authorize_sidecar_trust(auth, verified_fingerprint, default_save_dir).await
+}
+
+async fn authorize_sidecar_trust(
+    auth: &SidecarAuthConfig,
+    verified_fingerprint: &str,
+    default_save_dir: &Path,
+) -> std::result::Result<PathBuf, &'static str> {
     if let Some(store) = &auth.peer_store {
         let guard = store.lock().await;
         if !guard.should_auto_accept(Some(verified_fingerprint), auth.auto_accept) {
@@ -332,5 +488,35 @@ pub async fn authorize_sidecar_peer(
         Ok(default_save_dir.to_path_buf())
     } else {
         Err("unauthorized")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn pin_rate_limiter_locks_out_after_threshold_and_resets_on_success() {
+        let limiter = PinRateLimiter::new(3, Duration::from_secs(60));
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        assert_eq!(limiter.verify(ip, "1234", Some("0000")), Err("invalid_pin"));
+        assert_eq!(limiter.verify(ip, "1234", Some("1111")), Err("invalid_pin"));
+        // 3rd failure triggers lockout.
+        assert_eq!(
+            limiter.verify(ip, "1234", Some("2222")),
+            Err("pin_rate_limited")
+        );
+        // Even the right PIN is blocked while locked out.
+        assert_eq!(
+            limiter.verify(ip, "1234", Some("1234")),
+            Err("pin_rate_limited")
+        );
+
+        // Distinct IP is unaffected and clears its counter on valid PIN.
+        let ip2 = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 50));
+        assert_eq!(limiter.verify(ip2, "1234", Some("9999")), Err("invalid_pin"));
+        assert_eq!(limiter.verify(ip2, "1234", Some("1234")), Ok(()));
     }
 }

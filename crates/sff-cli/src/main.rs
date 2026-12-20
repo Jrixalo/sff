@@ -322,6 +322,27 @@ fn default_save_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())
+            .context("failed to install SIGTERM signal handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res?;
+            }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let settings = config_dir()
@@ -397,8 +418,23 @@ async fn main() -> Result<()> {
                         println!("  Fix: {fix_command}");
                     }
                 }
-                FirewallStatus::Ufw { fix_command, .. } => {
-                    println!("  ufw active\n  Fix: {fix_command}");
+                FirewallStatus::Ufw {
+                    active,
+                    tcp_open,
+                    udp_open,
+                    status_note,
+                    fix_command,
+                    ..
+                } => {
+                    println!(
+                        "  ufw active={active} (tcp_open={tcp_open:?}, udp_open={udp_open:?})"
+                    );
+                    if let Some(note) = status_note {
+                        println!("  Note: {note}");
+                    }
+                    if *active && (*tcp_open != Some(true) || *udp_open != Some(true)) {
+                        println!("  Fix: {fix_command}");
+                    }
                 }
                 FirewallStatus::Nftables { fix_command, .. } => {
                     println!("  nftables active\n  Note: {fix_command}");
@@ -983,7 +1019,7 @@ async fn main() -> Result<()> {
                 }
             });
 
-            tokio::signal::ctrl_c().await?;
+            wait_for_shutdown_signal().await?;
             println!("\nShutting down...");
             if let Some(fs) = fast_srv {
                 fs.stop().await;
@@ -1021,7 +1057,7 @@ async fn main() -> Result<()> {
                 println!("  {}://127.0.0.1:{}/", protocol.as_str(), share.port);
             }
             println!("Press Ctrl+C to stop sharing.");
-            tokio::signal::ctrl_c().await?;
+            wait_for_shutdown_signal().await?;
             share.stop().await;
         }
         Commands::Send {

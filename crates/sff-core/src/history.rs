@@ -1,3 +1,4 @@
+use crate::integrity::write_atomic_bytes_sync;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -53,13 +54,9 @@ impl HistoryStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, path)?;
+        let json = serde_json::to_vec_pretty(self)?;
+        write_atomic_bytes_sync(path, &json)
+            .with_context(|| format!("failed to save {}", path.display()))?;
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 use crate::identity::DEFAULT_PORT;
-use crate::integrity::ConflictPolicy;
+use crate::integrity::{ConflictPolicy, write_atomic_bytes_sync};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -105,16 +105,11 @@ impl Settings {
         settings
     }
 
-    /// Atomically persist settings via temp file + rename.
+    /// Atomically persist settings via unique temp file, `sync_all()`, and rename.
     pub fn save(&self, config_dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(config_dir)
-            .with_context(|| format!("failed to create {}", config_dir.display()))?;
         let dest = Self::file_path(config_dir);
-        let tmp = config_dir.join(".settings.json.tmp");
-        let data = serde_json::to_string_pretty(self)?;
-        std::fs::write(&tmp, data)
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &dest)
+        let data = serde_json::to_vec_pretty(self)?;
+        write_atomic_bytes_sync(&dest, &data)
             .with_context(|| format!("failed to save {}", dest.display()))?;
         Ok(())
     }
