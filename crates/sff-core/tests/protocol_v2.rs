@@ -108,7 +108,7 @@ async fn https_transfer_to_upstream_localsend_core_server_with_pinning() {
 
     let _ = stop_tx.send(());
     server.wait_stopped().await;
-    let _ = tokio::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 #[tokio::test]
@@ -174,7 +174,7 @@ async fn ipv6_receive_server_and_http_fallback_work() {
     assert_eq!(saved.blake3_hex, blake3::hash(&payload).to_hex().as_str());
 
     server.stop().await;
-    let _ = tokio::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 #[tokio::test]
@@ -235,5 +235,5 @@ async fn browser_reverse_transfer_download_url_serves_exact_file() {
     assert_eq!(downloaded.as_ref(), payload.as_slice());
 
     share.stop().await;
-    let _ = tokio::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }

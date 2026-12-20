@@ -1,0 +1,64 @@
+Name:           sff
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Somewhat Fucking Fast — native serverless LAN file transfers
+License:        Apache-2.0
+URL:            https://github.com/Jrixalo/sff
+Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
+
+BuildRequires:  cargo
+BuildRequires:  rust >= 1.88
+BuildRequires:  pkgconf-pkg-config
+BuildRequires:  gtk4-devel >= 4.14
+BuildRequires:  libadwaita-devel >= 1.5
+BuildRequires:  glib2-devel
+BuildRequires:  gcc
+
+Recommends:     firewalld
+
+%description
+Somewhat Fucking Fast (SFF) is a native, cross-distro Linux LAN file transfer
+application built in Rust with GTK4 and libadwaita on top of LocalSend's
+Protocol v2.2 Rust core. Supports mTLS SHA-256 pinning, dual-stack IPv4/IPv6,
+resumable .sff.part transfers, BLAKE3 verification, optional sff-v1 parallel
+mode, instant text/clipboard sync, and built-in firewall diagnostics.
+
+%prep
+%autosetup -n sff-%{version}
+
+%build
+export CARGO_HOME="${PWD}/.cargo-home"
+cargo build --release --locked -p sff-cli -p sff-gui
+
+%install
+install -Dm0755 target/release/sff %{buildroot}%{_bindir}/sff
+install -Dm0755 target/release/sff-gui %{buildroot}%{_bindir}/sff-gui
+install -Dm0644 packaging/io.github.jrixalo.sff.desktop \
+    %{buildroot}%{_datadir}/applications/io.github.jrixalo.sff.desktop
+install -Dm0644 packaging/io.github.jrixalo.sff.metainfo.xml \
+    %{buildroot}%{_datadir}/metainfo/io.github.jrixalo.sff.metainfo.xml
+install -Dm0644 assets/sff-mark.svg \
+    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg
+install -Dm0644 packaging/sff.service \
+    %{buildroot}%{_userunitdir}/sff.service
+sed -i 's|%h/.local/bin/sff|%{_bindir}/sff|g' %{buildroot}%{_userunitdir}/sff.service
+install -Dm0644 packaging/sff-send.desktop \
+    %{buildroot}%{_datadir}/kio/servicemenus/sff-send.desktop
+install -Dm0755 packaging/nautilus-send-with-sff.sh \
+    %{buildroot}%{_datadir}/nautilus/scripts/Send\ with\ SFF
+
+%files
+%license LICENSE NOTICE
+%doc README.md
+%{_bindir}/sff
+%{_bindir}/sff-gui
+%{_datadir}/applications/io.github.jrixalo.sff.desktop
+%{_datadir}/metainfo/io.github.jrixalo.sff.metainfo.xml
+%{_datadir}/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg
+%{_userunitdir}/sff.service
+%{_datadir}/kio/servicemenus/sff-send.desktop
+%{_datadir}/nautilus/scripts/Send with SFF
+
+%changelog
+* Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.1.0-1
+- Initial RPM package covering Milestones 1-5

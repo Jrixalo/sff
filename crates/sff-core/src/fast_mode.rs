@@ -433,7 +433,7 @@ async fn read_ack(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Res
     if reader.read_line(&mut line).await? == 0 {
         anyhow::bail!("server closed without ack");
     }
-    Ok(serde_json::from_str(line.trim()).context("invalid fast ack")?)
+    serde_json::from_str(line.trim()).context("invalid fast ack")
 }
 
 /// Send an instant UTF-8 text or clipboard message over `sff-v1`.

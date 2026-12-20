@@ -28,6 +28,8 @@ use tokio::sync::Mutex as TokioMutex;
 const THEME_CSS: &str = include_str!("style.css");
 const APP_MARK_SVG: &[u8] = include_bytes!("../../../assets/sff-mark.svg");
 
+type SendOutcome = (usize, u64, f64, String, Vec<PathBuf>, Option<String>);
+
 enum UiEvent {
     PeersDiscovered {
         peers: Vec<PeerRecord>,
@@ -40,7 +42,7 @@ enum UiEvent {
         eta: Option<f64>,
     },
     SendFinished {
-        result: Result<(usize, u64, f64, String, Vec<PathBuf>, Option<String>), String>,
+        result: Result<SendOutcome, String>,
     },
     ClipboardFinished {
         result: Result<String, String>,

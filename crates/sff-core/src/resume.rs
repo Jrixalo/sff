@@ -114,7 +114,7 @@ impl ResumeStore {
             self.entries.push(entry);
         }
         self.entries
-            .sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix));
+            .sort_by_key(|b| std::cmp::Reverse(b.updated_unix));
     }
 
     pub fn remove_by_part(&mut self, part_path: &Path) {
@@ -311,6 +311,7 @@ async fn handle_resume_conn(
 
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .read(true)
         .open(&part_path)

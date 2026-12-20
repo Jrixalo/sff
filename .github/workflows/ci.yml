@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build, Clippy & Test (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libglib2.0-dev \
+            libgdk-pixbuf-2.0-dev \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libgraphene-1.0-dev \
+            clang \
+            mold
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (SFF crates)
+        run: cargo clippy -p sff-core -p sff-cli -p sff-gui --all-targets --no-deps -- -D warnings
+
+      - name: Run test suite
+        run: cargo test -p sff-core -p sff-cli -p sff-gui
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p sff-cli -p sff-gui

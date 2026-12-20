@@ -88,7 +88,7 @@ async fn resumable_transfer_picks_up_from_saved_offset_after_drop() {
     assert!(resume_store.lock().await.entries.is_empty());
 
     srv.stop().await;
-    let _ = tokio::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 #[tokio::test]
@@ -135,7 +135,7 @@ async fn skip_identical_avoids_retransfer_over_protocol_v2() {
     };
 
     // First send transfers the file.
-    let first = send_files_v2(&tx_id, opts.clone(), &[src_file.clone()], |_, _, _, _| {})
+    let first = send_files_v2(&tx_id, opts.clone(), std::slice::from_ref(&src_file), |_, _, _, _| {})
         .await
         .unwrap();
     assert_eq!(first.files_sent, 1);
@@ -152,7 +152,7 @@ async fn skip_identical_avoids_retransfer_over_protocol_v2() {
     assert_eq!(second.total_bytes, 0);
 
     server.stop().await;
-    let _ = tokio::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 #[tokio::test]
@@ -218,7 +218,7 @@ async fn trusted_peer_auto_accepts_into_custom_save_dir_while_untrusted_is_decli
     };
 
     // Trusted peer is auto-accepted and lands in custom_dir.
-    let ok_res = send_files_v2(&trusted_id, opts.clone(), &[src_file.clone()], |_, _, _, _| {})
+    let ok_res = send_files_v2(&trusted_id, opts.clone(), std::slice::from_ref(&src_file), |_, _, _, _| {})
         .await
         .unwrap();
     assert_eq!(ok_res.files_sent, 1);
@@ -235,5 +235,5 @@ async fn trusted_peer_auto_accepts_into_custom_save_dir_while_untrusted_is_decli
     assert!(err.to_string().contains("403") || err.to_string().contains("prepare-upload failed"));
 
     server.stop().await;
-    let _ = tokio::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }

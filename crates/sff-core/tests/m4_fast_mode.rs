@@ -53,7 +53,7 @@ async fn parallel_four_stream_transfer_matches_blake3() {
     }
 
     srv.stop().await;
-    let _ = tokio::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 #[tokio::test]
@@ -106,7 +106,7 @@ async fn batch_directory_transfer_preserves_nested_paths() {
     );
 
     srv.stop().await;
-    let _ = tokio::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 #[tokio::test]
@@ -132,5 +132,5 @@ async fn instant_text_message_delivers_cleanly() {
     }
 
     srv.stop().await;
-    let _ = tokio::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }

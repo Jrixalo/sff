@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.jrixalo.sff</id>
+  <name>SFF</name>
+  <summary>Fast serverless LAN file transfers for Linux</summary>
+  <developer id="io.github.jrixalo">
+    <name>Jrixalo</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <description>
+    <p>
+      Somewhat Fucking Fast (SFF) is a native GTK4 and libadwaita LAN file
+      transfer app built on LocalSend's Protocol v2.2 Rust core. No cloud,
+      no accounts, and direct peer-to-peer transfers over your local network.
+    </p>
+    <ul>
+      <li>Protocol v2.2 dual-stack IPv4/IPv6 with mTLS SHA-256 pinning and HTTP fallback</li>
+      <li>Resumable transfers with .sff.part staging, BLAKE3 verification, and atomic commit</li>
+      <li>Non-blocking conflict policies: SkipIdentical, AutoRename, and Overwrite</li>
+      <li>Optional sff-v1 fast mode with parallel chunk streams, directory batching, and clipboard sync</li>
+      <li>Built-in firewall diagnostics and smart virtual-bridge interface filtering</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.jrixalo.sff.desktop</launchable>
+  <url type="homepage">https://github.com/Jrixalo/sff</url>
+  <url type="bugtracker">https://github.com/Jrixalo/sff/issues</url>
+  <url type="vcs-browser">https://github.com/Jrixalo/sff</url>
+  <categories>
+    <category>Network</category>
+    <category>FileTransfer</category>
+  </categories>
+  <keywords>
+    <keyword>lan</keyword>
+    <keyword>file-transfer</keyword>
+    <keyword>localsend</keyword>
+    <keyword>p2p</keyword>
+    <keyword>wayland</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>sff</binary>
+    <binary>sff-gui</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-20">
+      <description>
+        <p>Initial release covering Milestones 1–5: Protocol v2.2 engine, resumable transfers, live GTK4/libadwaita UI, sff-v1 fast mode, and cross-distro packaging.</p>
+      </description>
+    </release>
+  </releases>
+</component>

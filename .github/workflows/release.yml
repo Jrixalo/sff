@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cli-static:
+    name: Static CLI (${{ matrix.target }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build static sff binary
+        env:
+          CC: musl-gcc
+        run: cargo build --release --locked -p sff-cli --target ${{ matrix.target }}
+
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/sff dist/sff
+          strip dist/sff || true
+          tar -C dist -czf dist/sff-${{ matrix.target }}.tar.gz sff
+          rm dist/sff
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/sff-${{ matrix.target }}.tar.gz
+
+  rpm:
+    name: Fedora RPM
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install RPM and GTK4/libadwaita build deps
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            rpm-build \
+            tar \
+            gzip \
+            gcc \
+            pkgconf-pkg-config \
+            gtk4-devel \
+            libadwaita-devel \
+            glib2-devel \
+            cargo \
+            rust \
+            git
+
+      - name: Build RPM
+        run: |
+          VERSION="$(awk -F': *' '/^Version:/{print $2}' packaging/sff.spec)"
+          mkdir -p ~/rpmbuild/{SOURCES,SPECS}
+          git config --global --add safe.directory "$PWD"
+          git archive --format=tar.gz --prefix="sff-${VERSION}/" -o ~/rpmbuild/SOURCES/v${VERSION}.tar.gz HEAD
+          cp packaging/sff.spec ~/rpmbuild/SPECS/sff.spec
+          rpmbuild -bb ~/rpmbuild/SPECS/sff.spec
+          mkdir -p dist
+          cp ~/rpmbuild/RPMS/*/*.rpm dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fedora-rpm
+          path: dist/*.rpm
+
+  appimage:
+    name: AppImage (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GUI build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libglib2.0-dev \
+            libgdk-pixbuf-2.0-dev \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libgraphene-1.0-dev \
+            file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p sff-cli -p sff-gui
+
+      - name: Install appimagetool
+        run: |
+          curl -fSL -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod 0755 /usr/local/bin/appimagetool
+
+      - name: Build AppImage
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          [[ "$VERSION" =~ ^[0-9] ]] || VERSION="0.1.0"
+          SFF_VERSION="$VERSION" ./packaging/build-appimage.sh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage-x86_64
+          path: dist/*.AppImage
+
+  flatpak:
+    name: Flatpak Bundle (x86_64)
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-50
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Flatpak bundle
+        run: |
+          flatpak-builder --force-clean --repo=repo build-dir packaging/io.github.jrixalo.sff.yml
+          mkdir -p dist
+          flatpak build-bundle repo dist/io.github.jrixalo.sff.flatpak io.github.jrixalo.sff
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-x86_64
+          path: dist/*.flatpak
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [cli-static, rpm, appimage, flatpak]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

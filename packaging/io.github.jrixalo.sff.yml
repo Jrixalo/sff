@@ -1,0 +1,41 @@
+app-id: io.github.jrixalo.sff
+runtime: org.gnome.Platform
+runtime-version: "50"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: sff-gui
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=xdg-download
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/sff/cargo
+
+modules:
+  - name: sff
+    buildsystem: simple
+    # Uses network during Cargo fetch for standalone GitHub Release bundles.
+    # For Flathub submission, remove build-args and add generated cargo-sources.json.
+    build-options:
+      build-args:
+        - --share=network
+    build-commands:
+      - cargo build --release --locked -p sff-cli -p sff-gui
+      - install -Dm0755 target/release/sff /app/bin/sff
+      - install -Dm0755 target/release/sff-gui /app/bin/sff-gui
+      - install -Dm0644 packaging/io.github.jrixalo.sff.desktop /app/share/applications/io.github.jrixalo.sff.desktop
+      - install -Dm0644 packaging/io.github.jrixalo.sff.metainfo.xml /app/share/metainfo/io.github.jrixalo.sff.metainfo.xml
+      - install -Dm0644 assets/sff-mark.svg /app/share/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg
+      - install -Dm0644 LICENSE /app/share/licenses/io.github.jrixalo.sff/LICENSE
+      - install -Dm0644 NOTICE /app/share/licenses/io.github.jrixalo.sff/NOTICE
+    sources:
+      - type: dir
+        path: ..

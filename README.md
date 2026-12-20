@@ -28,7 +28,7 @@
 
 ---
 
-## Implemented (Milestones 1–4)
+## Implemented (Milestones 1–5)
 
 <table>
   <tr>
@@ -60,6 +60,11 @@
     <td width="40" align="center" valign="top"><img src="assets/icons/protocol.svg" alt="" width="24" height="24"></td>
     <td><strong>Optional <code>sff-v1</code> fast mode &amp; OS integration</strong><br>
     Parallel 4-stream offset chunking with <code>BLAKE3</code> verification and atomic rename, recursive batched directory transfers with path-traversal protection, and instant UTF-8 text/clipboard sync on port <code>53319</code> (<code>crates/sff-core/src/fast_mode.rs</code>). Ships user-level Nautilus/Dolphin actions, <code>.desktop</code>, SVG icon, and <code>systemd --user</code> unit installed cleanly via <code>sff install-desktop</code>.</td>
+  </tr>
+  <tr>
+    <td width="40" align="center" valign="top"><img src="assets/icons/share.svg" alt="" width="24" height="24"></td>
+    <td><strong>CI &amp; cross-distro packaging</strong><br>
+    GitHub Actions CI (<code>.github/workflows/ci.yml</code>) runs <code>clippy --no-deps -D warnings</code>, tests, and release builds on every push/PR. Tagged releases (<code>.github/workflows/release.yml</code>) build static musl <code>sff</code> binaries (<code>x86_64</code>, <code>aarch64</code>), Fedora RPM (<code>packaging/sff.spec</code>), AppImage (<code>packaging/build-appimage.sh</code>), and Flatpak bundle (<code>packaging/io.github.jrixalo.sff.yml</code>, GNOME 50) with AppStream metadata and <code>SHA256SUMS.txt</code>.</td>
   </tr>
   <tr>
     <td width="40" align="center" valign="top"><img src="assets/icons/diag.svg" alt="" width="24" height="24"></td>
@@ -121,13 +126,13 @@ cargo run -p sff-gui
 
 ## Verification Status
 
-- **Automated tests (`22/22` passed):**
+- **Automated checks (`22/22` passed, `clippy` clean):**
   - `13/13` `sff-core` unit tests (`device_cert`, `fast_mode` path traversal rejection, `history`, `integrity` + all 3 `ConflictPolicy` modes, `net_diag`, `peers` trust/auto-accept/save dir, `protocol`, `stats` decimal `MB/s` & ETA)
   - `3/3` Protocol v2.2 integration tests (`crates/sff-core/tests/protocol_v2.rs`): mTLS HTTPS pinning against upstream `localsend` core, dual-stack IPv6 + HTTP fallback, and browser reverse-transfer download API
   - `3/3` M2 engine integration tests (`crates/sff-core/tests/m2_engine.rs`): simulated Wi-Fi drop + resume from exact saved `1 MiB` offset, `SkipIdentical` zero-byte retransfer over Protocol v2.2, and trusted mTLS auto-accept into custom `save_dir` while untrusted senders are declined
   - `3/3` M4 `sff-v1` fast-mode integration tests (`crates/sff-core/tests/m4_fast_mode.rs`): 4-stream parallel transfer matching `BLAKE3`, batched recursive directory transfer preserving nested paths, and instant text delivery
 - **Live checks (Fedora 45, ROG Flow Z13, `wlp194s0`):** `sff id`, `sff diag`, dual-stack `sff serve` + `sff send` (exact `BLAKE3` match), `sff share --http` with `curl`, `sff peers pin/list/unpin`, `sff resume list`, `sff install-desktop` (verified in temp `HOME`), and zero-warning Wayland launch of `sff-gui`.
-- **Notes:** Receiving `sff-v1` / clipboard text runs via `sff serve --fast-port` (not yet toggled inside `sff-gui`'s Receive tab). Upstream interoperability has been verified against **`localsend` core's HTTP/TLS server** in-process and live CLI transfers on the same host — not yet against a separate physical LocalSend device (e.g., phone or second computer) on the LAN.
+- **Notes:** Receiving `sff-v1` / clipboard text runs via `sff serve --fast-port` (not yet toggled inside `sff-gui`'s Receive tab). GitHub Actions CI/release workflows and packaging specs are validated locally (YAML/XML/shell) and ready for their first remote run and second-distro check. Upstream interoperability has been verified against **`localsend` core's HTTP/TLS server** in-process and live CLI transfers on the same host — not yet against a separate physical LocalSend device (e.g., phone or second computer) on the LAN.
 
 ---
 
@@ -140,7 +145,7 @@ cargo run -p sff-gui
 | **M2** | Resumable offsets (`resume.json` + `--resume-port`), full `ConflictPolicy`, trusted auto-accept & per-device folders, `MB/s` + ETA | Complete |
 | **M3** | Live `sff-gui` (`Send`/`Receive`/`History`/`Network`), warm frosted-glass theme, toasts & notifications *(optional tray icon follow-up)* | Complete |
 | **M4** | Optional `sff-v1` fast mode, text/clipboard sync, `systemd --user` setup, Nautilus/Dolphin action | Complete |
-| **M5** | GitHub Actions CI, Flatpak, static `sff` CLI (`x86_64` + `aarch64`), Fedora RPM & AppImage | Next |
+| **M5** | GitHub Actions CI, Flatpak, static `sff` CLI (`x86_64` + `aarch64`), Fedora RPM & AppImage | Ready (pending first tag & cross-distro test) |
 
 ---
 
