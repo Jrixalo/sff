@@ -6,10 +6,19 @@
 //! - Instant UTF-8 text / clipboard messages
 
 use crate::device_cert::DeviceIdentity;
-use crate::integrity::{
-    ConflictPolicy, DestinationDecision, finalize_part, hash_file_blake3, part_path_for,
-    resolve_destination_blake3_with_reserved,
+use crate::dir_transfer::{
+    ActivePartialFile, CHECKPOINT_SCHEMA_VERSION, CompletedFileRecord,
+    DIR_CHECKPOINT_INTERVAL_BYTES, DirCommand, DirFileFinalAck, DirFileStartAck, DirSegmentAck,
+    DirSessionAck, DirTransferStore, MAX_MANIFEST_SEGMENT_BYTES, ManifestEntryKind,
+    ReceiverTransferCheckpoint, TransferLifecycleState, create_safe_dir_all,
+    ensure_no_symlink_escape, is_valid_blake3_hex, sanitize_manifest_rel_path,
+    validate_transfer_id,
 };
+use crate::integrity::{
+    ConflictPolicy, DestinationDecision, check_free_space, finalize_part, hash_file_blake3,
+    part_path_for, resolve_destination_blake3_with_reserved,
+};
+use crate::peers::now_unix;
 use crate::sidecar_tls::{
     PinRateLimiter, SidecarAuthConfig, SidecarLimits, accept_sidecar_tls_with_timeout,
     authorize_sidecar_peer_with_rate_limit, bind_sidecar_tcp, build_sidecar_tls_acceptor,
@@ -63,6 +72,21 @@ pub enum FastHeader {
         #[serde(default)]
         pin: Option<String>,
     },
+    DirSession {
+        transfer_id: String,
+        sender_alias: String,
+        #[serde(default)]
+        estimated_total_bytes: u64,
+        #[serde(default)]
+        pin: Option<String>,
+    },
+    DirCancel {
+        transfer_id: String,
+        #[serde(default)]
+        delete_partials: bool,
+        #[serde(default)]
+        pin: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +115,13 @@ pub enum FastEvent {
         bytes: u64,
         blake3_hex: String,
         streams: usize,
+    },
+    DirTransferCompleted {
+        transfer_id: String,
+        files_committed: u64,
+        files_skipped: u64,
+        directories_created: u64,
+        bytes_committed: u64,
     },
 }
 
@@ -403,6 +434,36 @@ pub async fn start_fast_server_on(
     limits: SidecarLimits,
     events_tx: mpsc::Sender<FastEvent>,
 ) -> Result<RunningFastServer> {
+    let fallback_state = save_dir
+        .parent()
+        .unwrap_or(&save_dir)
+        .join(format!(".sff-dir-state-{}", uuid::Uuid::new_v4().simple()));
+    start_fast_server_with_state(
+        bind_addr,
+        port,
+        save_dir,
+        fallback_state,
+        conflict_policy,
+        auth,
+        limits,
+        events_tx,
+    )
+    .await
+}
+
+/// Start an mTLS `sff-v1` listener with an explicit persistent `state_dir` for resumable
+/// directory transfer checkpoints (surviving server restarts).
+#[allow(clippy::too_many_arguments)]
+pub async fn start_fast_server_with_state(
+    bind_addr: Option<IpAddr>,
+    port: u16,
+    save_dir: PathBuf,
+    state_dir: PathBuf,
+    conflict_policy: ConflictPolicy,
+    auth: SidecarAuthConfig,
+    limits: SidecarLimits,
+    events_tx: mpsc::Sender<FastEvent>,
+) -> Result<RunningFastServer> {
     tokio::fs::create_dir_all(&save_dir).await?;
     let listener = bind_sidecar_tcp(bind_addr, port).await?;
     let local_addr = listener.local_addr()?;
@@ -412,6 +473,9 @@ pub async fn start_fast_server_on(
     let cancel = CancellationToken::new();
     let sessions: Arc<Mutex<HashMap<String, ParallelSessionSlot>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let active_dir_transfers: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let active_dir_paths: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+    let dir_store = Arc::new(DirTransferStore::new(&state_dir));
     let conn_limit = Arc::new(Semaphore::new(limits.max_concurrent_connections.max(1)));
     let pin_limiter = Arc::new(PinRateLimiter::new(
         limits.max_pin_failures,
@@ -434,6 +498,7 @@ pub async fn start_fast_server_on(
                 _ = cancel_loop.cancelled() => break,
                 _ = sweep_interval.tick() => {
                     sweep_expired_sessions(&sessions, limits.session_ttl, false).await;
+                    let _ = dir_store.sweep_expired(now_unix()).await;
                 }
                 _ = child_tasks.join_next(), if !child_tasks.is_empty() => {}
                 accepted = listener.accept() => {
@@ -452,6 +517,9 @@ pub async fn start_fast_server_on(
                     let limits = limits.clone();
                     let pin_limiter = pin_limiter.clone();
                     let sessions = sessions.clone();
+                    let active_dir_transfers = active_dir_transfers.clone();
+                    let active_dir_paths = active_dir_paths.clone();
+                    let dir_store = dir_store.clone();
                     let tx = events_tx.clone();
                     let peer_ip = peer_addr.ip();
                     child_tasks.spawn(async move {
@@ -478,6 +546,9 @@ pub async fn start_fast_server_on(
                             &limits,
                             &pin_limiter,
                             sessions,
+                            active_dir_transfers,
+                            active_dir_paths,
+                            dir_store,
                             tx,
                         )
                         .await
@@ -544,6 +615,9 @@ async fn handle_fast_conn(
     limits: &SidecarLimits,
     pin_limiter: &PinRateLimiter,
     sessions: Arc<Mutex<HashMap<String, ParallelSessionSlot>>>,
+    active_dir_transfers: Arc<Mutex<HashSet<String>>>,
+    active_dir_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    dir_store: Arc<DirTransferStore>,
     events_tx: mpsc::Sender<FastEvent>,
 ) -> Result<()> {
     let verified_fp = extract_verified_client_fingerprint(&stream)?;
@@ -1066,9 +1140,1382 @@ async fn handle_fast_conn(
             }
             write_ack(&mut w, true, "ok").await?;
         }
+        FastHeader::DirCancel {
+            transfer_id,
+            delete_partials,
+            pin,
+        } => {
+            if let Err(code) = authorize_sidecar_peer_with_rate_limit(
+                auth,
+                pin_limiter,
+                peer_ip,
+                &verified_fp,
+                pin.as_deref(),
+                save_dir,
+            )
+            .await
+            {
+                write_ack(&mut w, false, code).await?;
+                anyhow::bail!("sff-v1 dir cancel rejected: {code}");
+            }
+            if let Err(code) = validate_transfer_id(&transfer_id) {
+                write_ack(&mut w, false, code).await?;
+                anyhow::bail!("sff-v1 dir cancel rejected: {code}");
+            }
+            {
+                let active = active_dir_transfers.lock().await;
+                if active.contains(&transfer_id) {
+                    write_ack(&mut w, false, "transfer_in_progress").await?;
+                    anyhow::bail!("cannot cancel active transfer {transfer_id}");
+                }
+            }
+            match dir_store
+                .cancel_transfer(&transfer_id, Some(&verified_fp), delete_partials)
+                .await
+            {
+                Ok(_) => write_ack(&mut w, true, "cancelled").await?,
+                Err(code) => {
+                    write_ack(&mut w, false, code).await?;
+                    anyhow::bail!("sff-v1 dir cancel failed: {code}");
+                }
+            }
+        }
+        FastHeader::DirSession {
+            transfer_id,
+            sender_alias,
+            estimated_total_bytes,
+            pin,
+        } => {
+            handle_dir_session(
+                &mut reader,
+                &mut w,
+                peer_ip,
+                &verified_fp,
+                transfer_id,
+                sender_alias,
+                estimated_total_bytes,
+                pin,
+                save_dir,
+                conflict_policy,
+                auth,
+                limits,
+                pin_limiter,
+                sessions,
+                active_dir_transfers,
+                active_dir_paths,
+                dir_store,
+                events_tx,
+            )
+            .await?;
+        }
     }
 
     Ok(())
+}
+
+async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
+    let line = serde_json::to_string(msg)?;
+    w.write_all(format!("{line}\n").as_bytes()).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+async fn release_dir_paths(
+    active_dir_paths: &Arc<Mutex<HashSet<PathBuf>>>,
+    part_path: &Path,
+    final_path: &Path,
+) {
+    let mut guard = active_dir_paths.lock().await;
+    guard.remove(part_path);
+    guard.remove(final_path);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_dir_session<R, W>(
+    reader: &mut R,
+    w: &mut W,
+    peer_ip: IpAddr,
+    verified_fp: &str,
+    transfer_id: String,
+    sender_alias: String,
+    estimated_total_bytes: u64,
+    pin: Option<String>,
+    save_dir: &Path,
+    conflict_policy: ConflictPolicy,
+    auth: &SidecarAuthConfig,
+    limits: &SidecarLimits,
+    pin_limiter: &PinRateLimiter,
+    sessions: Arc<Mutex<HashMap<String, ParallelSessionSlot>>>,
+    active_dir_transfers: Arc<Mutex<HashSet<String>>>,
+    active_dir_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    dir_store: Arc<DirTransferStore>,
+    events_tx: mpsc::Sender<FastEvent>,
+) -> Result<()>
+where
+    R: AsyncBufRead + AsyncReadExt + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let dest_root = match authorize_sidecar_peer_with_rate_limit(
+        auth,
+        pin_limiter,
+        peer_ip,
+        verified_fp,
+        pin.as_deref(),
+        save_dir,
+    )
+    .await
+    {
+        Ok(dir) => dir,
+        Err(code) => {
+            write_json_line(
+                w,
+                &DirSessionAck {
+                    ok: false,
+                    status: code.to_string(),
+                    next_expected_segment: 0,
+                    files_committed: 0,
+                    bytes_committed: 0,
+                },
+            )
+            .await?;
+            anyhow::bail!("dir session rejected: {code}");
+        }
+    };
+
+    if let Err(code) = validate_transfer_id(&transfer_id) {
+        write_json_line(
+            w,
+            &DirSessionAck {
+                ok: false,
+                status: code.to_string(),
+                next_expected_segment: 0,
+                files_committed: 0,
+                bytes_committed: 0,
+            },
+        )
+        .await?;
+        anyhow::bail!("dir session rejected: {code}");
+    }
+
+    // Lock transfer_id to prevent concurrent writers on the same transfer checkpoint.
+    {
+        let mut active = active_dir_transfers.lock().await;
+        if active.contains(&transfer_id) {
+            write_json_line(
+                w,
+                &DirSessionAck {
+                    ok: false,
+                    status: "transfer_in_progress".to_string(),
+                    next_expected_segment: 0,
+                    files_committed: 0,
+                    bytes_committed: 0,
+                },
+            )
+            .await?;
+            anyhow::bail!("dir transfer {transfer_id} is already active");
+        }
+        active.insert(transfer_id.clone());
+    }
+
+    let session_result: Result<()> = async {
+        tokio::fs::create_dir_all(&dest_root).await?;
+        let canon_dest_root = tokio::fs::canonicalize(&dest_root).await?;
+        let now = now_unix();
+        let ttl_secs = limits.transfer_checkpoint_ttl.as_secs().max(1);
+
+        let (mut meta, init_status) = match dir_store.load_meta(&transfer_id) {
+            Err(code) => {
+                write_json_line(
+                    w,
+                    &DirSessionAck {
+                        ok: false,
+                        status: code.to_string(),
+                        next_expected_segment: 0,
+                        files_committed: 0,
+                        bytes_committed: 0,
+                    },
+                )
+                .await?;
+                anyhow::bail!("dir checkpoint load failed: {code}");
+            }
+            Ok(Some(mut existing)) => {
+                if !existing.peer_fingerprint.eq_ignore_ascii_case(verified_fp) {
+                    write_json_line(
+                        w,
+                        &DirSessionAck {
+                            ok: false,
+                            status: "unauthorized".to_string(),
+                            next_expected_segment: 0,
+                            files_committed: 0,
+                            bytes_committed: 0,
+                        },
+                    )
+                    .await?;
+                    anyhow::bail!(
+                        "peer attempted unauthorized reuse of transfer checkpoint {transfer_id}"
+                    );
+                }
+                match existing.state {
+                    TransferLifecycleState::Cancelled => {
+                        write_json_line(
+                            w,
+                            &DirSessionAck {
+                                ok: false,
+                                status: "transfer_cancelled".to_string(),
+                                next_expected_segment: 0,
+                                files_committed: 0,
+                                bytes_committed: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("dir transfer {transfer_id} was cancelled");
+                    }
+                    TransferLifecycleState::Expired => {
+                        write_json_line(
+                            w,
+                            &DirSessionAck {
+                                ok: false,
+                                status: "transfer_expired".to_string(),
+                                next_expected_segment: 0,
+                                files_committed: 0,
+                                bytes_committed: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("dir transfer {transfer_id} has expired");
+                    }
+                    TransferLifecycleState::Completed => {
+                        write_json_line(
+                            w,
+                            &DirSessionAck {
+                                ok: false,
+                                status: "transfer_completed".to_string(),
+                                next_expected_segment: existing.next_expected_segment,
+                                files_committed: existing.files_committed,
+                                bytes_committed: existing.bytes_committed,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("dir transfer {transfer_id} is already completed");
+                    }
+                    TransferLifecycleState::Failed => {
+                        write_json_line(
+                            w,
+                            &DirSessionAck {
+                                ok: false,
+                                status: "checkpoint_corrupt".to_string(),
+                                next_expected_segment: 0,
+                                files_committed: 0,
+                                bytes_committed: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("dir transfer {transfer_id} is in failed state");
+                    }
+                    TransferLifecycleState::Active => {}
+                }
+                if now > existing.expires_unix {
+                    if let Some(active) = existing.active_file.take() {
+                        let _ = tokio::fs::remove_file(&active.part_path).await;
+                    }
+                    existing.state = TransferLifecycleState::Expired;
+                    existing.updated_unix = now;
+                    let _ = dir_store.save_meta_async(&existing).await;
+                    dir_store.remove_segment_journals(&transfer_id).await;
+                    write_json_line(
+                        w,
+                        &DirSessionAck {
+                            ok: false,
+                            status: "transfer_expired".to_string(),
+                            next_expected_segment: 0,
+                            files_committed: 0,
+                            bytes_committed: 0,
+                        },
+                    )
+                    .await?;
+                    anyhow::bail!("dir transfer {transfer_id} expired");
+                }
+                if existing.save_root != canon_dest_root {
+                    write_json_line(
+                        w,
+                        &DirSessionAck {
+                            ok: false,
+                            status: "unauthorized".to_string(),
+                            next_expected_segment: 0,
+                            files_committed: 0,
+                            bytes_committed: 0,
+                        },
+                    )
+                    .await?;
+                    anyhow::bail!("dir transfer {transfer_id} save root mismatch");
+                }
+                existing.updated_unix = now;
+                existing.expires_unix = now.saturating_add(ttl_secs);
+                dir_store.save_meta_async(&existing).await?;
+                (existing, "resume")
+            }
+            Ok(None) => {
+                if estimated_total_bytes > limits.max_transfer_bytes {
+                    write_json_line(
+                        w,
+                        &DirSessionAck {
+                            ok: false,
+                            status: "transfer_too_large".to_string(),
+                            next_expected_segment: 0,
+                            files_committed: 0,
+                            bytes_committed: 0,
+                        },
+                    )
+                    .await?;
+                    anyhow::bail!("estimated transfer size exceeds max_transfer_bytes");
+                }
+                if estimated_total_bytes > 0
+                    && let Err(code) = check_free_space(
+                        &canon_dest_root,
+                        estimated_total_bytes,
+                        limits.min_free_space_reserve_bytes,
+                        limits.free_space_override_bytes,
+                    )
+                {
+                    write_json_line(
+                        w,
+                        &DirSessionAck {
+                            ok: false,
+                            status: code.to_string(),
+                            next_expected_segment: 0,
+                            files_committed: 0,
+                            bytes_committed: 0,
+                        },
+                    )
+                    .await?;
+                    anyhow::bail!("dir session preflight rejected: {code}");
+                }
+                let created = ReceiverTransferCheckpoint {
+                    version: CHECKPOINT_SCHEMA_VERSION,
+                    transfer_id: transfer_id.clone(),
+                    peer_fingerprint: verified_fp.to_string(),
+                    sender_alias,
+                    save_root: canon_dest_root.clone(),
+                    conflict_policy,
+                    state: TransferLifecycleState::Active,
+                    created_unix: now,
+                    updated_unix: now,
+                    expires_unix: now.saturating_add(ttl_secs),
+                    estimated_total_bytes,
+                    bytes_committed: 0,
+                    files_committed: 0,
+                    files_skipped: 0,
+                    directories_created: 0,
+                    entries_accepted: 0,
+                    next_expected_segment: 0,
+                    highest_segment_received: None,
+                    final_segment_received: false,
+                    active_file: None,
+                };
+                dir_store.save_meta_async(&created).await?;
+                (created, "fresh")
+            }
+        };
+
+        write_json_line(
+            w,
+            &DirSessionAck {
+                ok: true,
+                status: init_status.to_string(),
+                next_expected_segment: meta.next_expected_segment,
+                files_committed: meta.files_committed,
+                bytes_committed: meta.bytes_committed,
+            },
+        )
+        .await?;
+
+        let mut cached_seg_idx: Option<u32> = None;
+        let mut cached_completed: HashMap<String, CompletedFileRecord> = HashMap::new();
+        let mut files_since_meta_sync = 0u64;
+        let max_cmd_line = MAX_MANIFEST_SEGMENT_BYTES.saturating_add(64 * 1024);
+        let mut buf = vec![0u8; BUF_SIZE];
+
+        while let Some(cmd_line) =
+            read_bounded_line(reader, max_cmd_line, limits.header_read_timeout).await?
+        {
+            let cmd: DirCommand = match serde_json::from_str(cmd_line.trim()) {
+                Ok(c) => c,
+                Err(_) => {
+                    write_ack(w, false, "manifest_invalid").await?;
+                    anyhow::bail!("malformed directory transfer command JSON");
+                }
+            };
+
+            match cmd {
+                DirCommand::Segment {
+                    segment_index,
+                    is_final,
+                    entries,
+                } => {
+                    if entries.len() > limits.max_manifest_segment_entries {
+                        write_json_line(
+                            w,
+                            &DirSegmentAck {
+                                ok: false,
+                                status: "too_many_entries".to_string(),
+                                directories_created: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("manifest segment entry count exceeds limit");
+                    }
+                    if segment_index > meta.next_expected_segment {
+                        write_json_line(
+                            w,
+                            &DirSegmentAck {
+                                ok: false,
+                                status: "segment_out_of_order".to_string(),
+                                directories_created: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!(
+                            "out-of-order segment {segment_index} > expected {}",
+                            meta.next_expected_segment
+                        );
+                    }
+                    if meta.final_segment_received && segment_index > meta.next_expected_segment {
+                        write_json_line(
+                            w,
+                            &DirSegmentAck {
+                                ok: false,
+                                status: "segment_out_of_order".to_string(),
+                                directories_created: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("segment received after final segment");
+                    }
+
+                    // Load completed map for this segment (bounded to one segment in memory).
+                    if cached_seg_idx != Some(segment_index) {
+                        cached_completed = match dir_store
+                            .load_segment_completed(&meta.transfer_id, segment_index)
+                        {
+                            Ok(m) => m,
+                            Err(code) => {
+                                write_json_line(
+                                    w,
+                                    &DirSegmentAck {
+                                        ok: false,
+                                        status: code.to_string(),
+                                        directories_created: 0,
+                                    },
+                                )
+                                .await?;
+                                anyhow::bail!("failed to load segment journal: {code}");
+                            }
+                        };
+                        cached_seg_idx = Some(segment_index);
+                    }
+
+                    // Validate every manifest entry before touching the filesystem.
+                    let mut seen_paths: HashSet<String> = HashSet::with_capacity(entries.len());
+                    let mut validated_dirs: Vec<String> = Vec::new();
+                    let mut segment_needed_bytes = 0u64;
+                    let mut segment_total_bytes = 0u64;
+
+                    for entry in &entries {
+                        let safe_rel = match sanitize_manifest_rel_path(&entry.rel_path) {
+                            Ok(p) => p,
+                            Err(code) => {
+                                write_json_line(
+                                    w,
+                                    &DirSegmentAck {
+                                        ok: false,
+                                        status: code.to_string(),
+                                        directories_created: 0,
+                                    },
+                                )
+                                .await?;
+                                anyhow::bail!("unsafe manifest path rejected: {code}");
+                            }
+                        };
+                        if !seen_paths.insert(safe_rel.clone()) {
+                            write_json_line(
+                                w,
+                                &DirSegmentAck {
+                                    ok: false,
+                                    status: "manifest_invalid".to_string(),
+                                    directories_created: 0,
+                                },
+                            )
+                            .await?;
+                            anyhow::bail!("duplicate relative path in manifest segment");
+                        }
+                        match entry.kind {
+                            ManifestEntryKind::Directory => {
+                                if entry.size != 0 {
+                                    write_json_line(
+                                        w,
+                                        &DirSegmentAck {
+                                            ok: false,
+                                            status: "manifest_invalid".to_string(),
+                                            directories_created: 0,
+                                        },
+                                    )
+                                    .await?;
+                                    anyhow::bail!("directory entry has non-zero size");
+                                }
+                                validated_dirs.push(safe_rel);
+                            }
+                            ManifestEntryKind::File => {
+                                if entry.size > limits.max_file_bytes {
+                                    write_json_line(
+                                        w,
+                                        &DirSegmentAck {
+                                            ok: false,
+                                            status: "file_too_large".to_string(),
+                                            directories_created: 0,
+                                        },
+                                    )
+                                    .await?;
+                                    anyhow::bail!("manifest file exceeds max_file_bytes");
+                                }
+                                let Some(next_seg_total) =
+                                    segment_total_bytes.checked_add(entry.size)
+                                else {
+                                    write_json_line(
+                                        w,
+                                        &DirSegmentAck {
+                                            ok: false,
+                                            status: "transfer_too_large".to_string(),
+                                            directories_created: 0,
+                                        },
+                                    )
+                                    .await?;
+                                    anyhow::bail!("manifest byte total overflow");
+                                };
+                                if next_seg_total > limits.max_transfer_bytes {
+                                    write_json_line(
+                                        w,
+                                        &DirSegmentAck {
+                                            ok: false,
+                                            status: "transfer_too_large".to_string(),
+                                            directories_created: 0,
+                                        },
+                                    )
+                                    .await?;
+                                    anyhow::bail!("manifest segment exceeds max_transfer_bytes");
+                                }
+                                segment_total_bytes = next_seg_total;
+                                if !cached_completed.contains_key(&safe_rel) {
+                                    let already_on_part = meta
+                                        .active_file
+                                        .as_ref()
+                                        .filter(|a| a.rel_path == safe_rel)
+                                        .map(|a| a.bytes_received.min(entry.size))
+                                        .unwrap_or(0);
+                                    let rem = entry.size.saturating_sub(already_on_part);
+                                    segment_needed_bytes =
+                                        segment_needed_bytes.saturating_add(rem);
+                                }
+                            }
+                        }
+                    }
+
+                    let is_new_segment = meta
+                        .highest_segment_received
+                        .is_none_or(|highest| segment_index > highest);
+                    if is_new_segment {
+                        let Some(next_entries) =
+                            meta.entries_accepted.checked_add(entries.len() as u64)
+                        else {
+                            write_json_line(
+                                w,
+                                &DirSegmentAck {
+                                    ok: false,
+                                    status: "too_many_entries".to_string(),
+                                    directories_created: 0,
+                                },
+                            )
+                            .await?;
+                            anyhow::bail!("transfer entry count overflow");
+                        };
+                        if next_entries > limits.max_total_transfer_entries {
+                            write_json_line(
+                                w,
+                                &DirSegmentAck {
+                                    ok: false,
+                                    status: "too_many_entries".to_string(),
+                                    directories_created: 0,
+                                },
+                            )
+                            .await?;
+                            anyhow::bail!("total transfer entry count exceeds limit");
+                        }
+                        meta.entries_accepted = next_entries;
+                        meta.highest_segment_received = Some(segment_index);
+                    }
+
+                    if segment_needed_bytes > 0
+                        && let Err(code) = check_free_space(
+                            &meta.save_root,
+                            segment_needed_bytes,
+                            limits.min_free_space_reserve_bytes,
+                            limits.free_space_override_bytes,
+                        )
+                    {
+                        write_json_line(
+                            w,
+                            &DirSegmentAck {
+                                ok: false,
+                                status: code.to_string(),
+                                directories_created: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("segment free-space preflight rejected: {code}");
+                    }
+
+                    let mut dirs_created_now = 0u64;
+                    for dir_rel in validated_dirs {
+                        if let Err(code) =
+                            create_safe_dir_all(&meta.save_root, Path::new(&dir_rel)).await
+                        {
+                            write_json_line(
+                                w,
+                                &DirSegmentAck {
+                                    ok: false,
+                                    status: code.to_string(),
+                                    directories_created: dirs_created_now,
+                                },
+                            )
+                            .await?;
+                            anyhow::bail!("safe directory creation rejected: {code}");
+                        }
+                        dirs_created_now = dirs_created_now.saturating_add(1);
+                    }
+
+                    meta.directories_created =
+                        meta.directories_created.saturating_add(dirs_created_now);
+                    if is_final {
+                        meta.final_segment_received = true;
+                    }
+                    let now_seg = now_unix();
+                    meta.updated_unix = now_seg;
+                    meta.expires_unix = now_seg.saturating_add(ttl_secs);
+                    dir_store.save_meta_async(&meta).await?;
+
+                    write_json_line(
+                        w,
+                        &DirSegmentAck {
+                            ok: true,
+                            status: "ok".to_string(),
+                            directories_created: dirs_created_now,
+                        },
+                    )
+                    .await?;
+                }
+                DirCommand::FileStart {
+                    segment_index,
+                    rel_path,
+                    total_bytes,
+                    blake3_expected,
+                } => {
+                    let safe_rel = match sanitize_manifest_rel_path(&rel_path) {
+                        Ok(p) => p,
+                        Err(code) => {
+                            write_json_line(
+                                w,
+                                &DirFileStartAck {
+                                    ok: false,
+                                    status: code.to_string(),
+                                    offset: 0,
+                                },
+                            )
+                            .await?;
+                            anyhow::bail!("unsafe file path rejected: {code}");
+                        }
+                    };
+                    if !is_valid_blake3_hex(&blake3_expected) {
+                        write_json_line(
+                            w,
+                            &DirFileStartAck {
+                                ok: false,
+                                status: "invalid_blake3".to_string(),
+                                offset: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("invalid blake3_expected digest");
+                    }
+                    if total_bytes > limits.max_file_bytes {
+                        write_json_line(
+                            w,
+                            &DirFileStartAck {
+                                ok: false,
+                                status: "file_too_large".to_string(),
+                                offset: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("file exceeds max_file_bytes");
+                    }
+                    if segment_index > meta.next_expected_segment {
+                        write_json_line(
+                            w,
+                            &DirFileStartAck {
+                                ok: false,
+                                status: "segment_out_of_order".to_string(),
+                                offset: 0,
+                            },
+                        )
+                        .await?;
+                        anyhow::bail!("file segment_index out of order");
+                    }
+
+                    if cached_seg_idx != Some(segment_index) {
+                        cached_completed = match dir_store
+                            .load_segment_completed(&meta.transfer_id, segment_index)
+                        {
+                            Ok(m) => m,
+                            Err(code) => {
+                                write_json_line(
+                                    w,
+                                    &DirFileStartAck {
+                                        ok: false,
+                                        status: code.to_string(),
+                                        offset: 0,
+                                    },
+                                )
+                                .await?;
+                                anyhow::bail!("failed to load segment journal: {code}");
+                            }
+                        };
+                        cached_seg_idx = Some(segment_index);
+                    }
+
+                    // 1. Skip already verified completed files from this transfer's checkpoint.
+                    if let Some(done_rec) = cached_completed.get(&safe_rel)
+                        && done_rec.size == total_bytes
+                        && done_rec.blake3_hex.eq_ignore_ascii_case(&blake3_expected)
+                        && let Ok(disk_meta) =
+                            tokio::fs::symlink_metadata(&done_rec.final_path).await
+                        && disk_meta.is_file()
+                        && !disk_meta.file_type().is_symlink()
+                        && disk_meta.len() == total_bytes
+                    {
+                        write_json_line(
+                            w,
+                            &DirFileStartAck {
+                                ok: true,
+                                status: "skip_completed".to_string(),
+                                offset: total_bytes,
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+
+                    // 2. Check for resumable partial `.sff.part` recorded in meta.active_file.
+                    let mut resumed_open: Option<(PathBuf, PathBuf, u64, tokio::fs::File)> = None;
+                    if let Some(active) = meta.active_file.clone()
+                        && active.rel_path == safe_rel
+                        && active.total_bytes == total_bytes
+                        && active.blake3_expected.eq_ignore_ascii_case(&blake3_expected)
+                    {
+                        if let Err(code) =
+                            ensure_no_symlink_escape(&meta.save_root, Path::new(&safe_rel)).await
+                        {
+                            write_json_line(
+                                w,
+                                &DirFileStartAck {
+                                    ok: false,
+                                    status: code.to_string(),
+                                    offset: 0,
+                                },
+                            )
+                            .await?;
+                            anyhow::bail!("symlink escape rejected on resume: {code}");
+                        }
+                        if let Ok(part_meta) =
+                            tokio::fs::symlink_metadata(&active.part_path).await
+                            && part_meta.is_file()
+                            && !part_meta.file_type().is_symlink()
+                        {
+                            {
+                                let mut locked = active_dir_paths.lock().await;
+                                if locked.contains(&active.part_path)
+                                    || locked.contains(&active.final_path)
+                                {
+                                    write_json_line(
+                                        w,
+                                        &DirFileStartAck {
+                                            ok: false,
+                                            status: "path_in_use".to_string(),
+                                            offset: 0,
+                                        },
+                                    )
+                                    .await?;
+                                    anyhow::bail!("resume destination path already in use");
+                                }
+                                locked.insert(active.part_path.clone());
+                                locked.insert(active.final_path.clone());
+                            }
+                            match tokio::fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(&active.part_path)
+                                .await
+                            {
+                                Ok(mut f) => {
+                                    let disk_len = f
+                                        .metadata()
+                                        .await
+                                        .map(|m| m.len())
+                                        .unwrap_or(0)
+                                        .min(total_bytes);
+                                    let rem = total_bytes.saturating_sub(disk_len);
+                                    if rem > 0
+                                        && let Err(code) = check_free_space(
+                                            &meta.save_root,
+                                            rem,
+                                            limits.min_free_space_reserve_bytes,
+                                            limits.free_space_override_bytes,
+                                        )
+                                    {
+                                        drop(f);
+                                        release_dir_paths(
+                                            &active_dir_paths,
+                                            &active.part_path,
+                                            &active.final_path,
+                                        )
+                                        .await;
+                                        write_json_line(
+                                            w,
+                                            &DirFileStartAck {
+                                                ok: false,
+                                                status: code.to_string(),
+                                                offset: 0,
+                                            },
+                                        )
+                                        .await?;
+                                        anyhow::bail!("insufficient space on resume");
+                                    }
+                                    f.set_len(disk_len).await?;
+                                    f.seek(SeekFrom::Start(disk_len)).await?;
+                                    resumed_open =
+                                        Some((active.part_path, active.final_path, disk_len, f));
+                                }
+                                Err(_) => {
+                                    release_dir_paths(
+                                        &active_dir_paths,
+                                        &active.part_path,
+                                        &active.final_path,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Otherwise start a fresh destination file (checking caps, symlinks, conflicts, free space).
+                    let (part_path, final_path, start_offset, start_status, mut file) =
+                        if let Some((part, dest, off, f)) = resumed_open {
+                            (part, dest, off, "resume", f)
+                        } else {
+                            let Some(next_total) = meta.bytes_committed.checked_add(total_bytes)
+                            else {
+                                write_json_line(
+                                    w,
+                                    &DirFileStartAck {
+                                        ok: false,
+                                        status: "transfer_too_large".to_string(),
+                                        offset: 0,
+                                    },
+                                )
+                                .await?;
+                                anyhow::bail!("transfer byte counter overflow");
+                            };
+                            if next_total > limits.max_transfer_bytes {
+                                write_json_line(
+                                    w,
+                                    &DirFileStartAck {
+                                        ok: false,
+                                        status: "transfer_too_large".to_string(),
+                                        offset: 0,
+                                    },
+                                )
+                                .await?;
+                                anyhow::bail!("aggregate transfer exceeds max_transfer_bytes");
+                            }
+
+                            let rel_pb = Path::new(&safe_rel);
+                            if let Some(parent) = rel_pb.parent()
+                                && !parent.as_os_str().is_empty()
+                                && let Err(code) =
+                                    create_safe_dir_all(&meta.save_root, parent).await
+                            {
+                                write_json_line(
+                                    w,
+                                    &DirFileStartAck {
+                                        ok: false,
+                                        status: code.to_string(),
+                                        offset: 0,
+                                    },
+                                )
+                                .await?;
+                                anyhow::bail!("safe parent directory rejected: {code}");
+                            }
+                            let candidate = match ensure_no_symlink_escape(&meta.save_root, rel_pb)
+                                .await
+                            {
+                                Ok(p) => p,
+                                Err(code) => {
+                                    write_json_line(
+                                        w,
+                                        &DirFileStartAck {
+                                            ok: false,
+                                            status: code.to_string(),
+                                            offset: 0,
+                                        },
+                                    )
+                                    .await?;
+                                    anyhow::bail!("symlink escape rejected: {code}");
+                                }
+                            };
+
+                            let mut reserved = active_dir_paths.lock().await.clone();
+                            {
+                                let guard = sessions.lock().await;
+                                for slot in guard.values() {
+                                    slot.collect_claimed_paths(&mut reserved);
+                                }
+                            }
+                            let final_path = match resolve_destination_blake3_with_reserved(
+                                &candidate,
+                                Some(&blake3_expected),
+                                Some(total_bytes),
+                                meta.conflict_policy,
+                                &reserved,
+                            )
+                            .await
+                            {
+                                Ok(DestinationDecision::SkipIdentical { existing, sha256_hex }) => {
+                                    let rec = CompletedFileRecord {
+                                        rel_path: safe_rel.clone(),
+                                        size: total_bytes,
+                                        blake3_hex: sha256_hex,
+                                        final_path: existing,
+                                    };
+                                    dir_store
+                                        .append_segment_completed_async(
+                                            &meta.transfer_id,
+                                            segment_index,
+                                            &rec,
+                                        )
+                                        .await?;
+                                    cached_completed.insert(safe_rel.clone(), rec);
+                                    meta.files_skipped = meta.files_skipped.saturating_add(1);
+                                    meta.updated_unix = now_unix();
+                                    files_since_meta_sync = files_since_meta_sync.saturating_add(1);
+                                    if files_since_meta_sync >= 64 {
+                                        files_since_meta_sync = 0;
+                                        dir_store
+                                            .sync_segment_journal_async(
+                                                &meta.transfer_id,
+                                                segment_index,
+                                            )
+                                            .await;
+                                        dir_store.save_meta_async(&meta).await?;
+                                    }
+                                    write_json_line(
+                                        w,
+                                        &DirFileStartAck {
+                                            ok: true,
+                                            status: "skip_identical".to_string(),
+                                            offset: total_bytes,
+                                        },
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                                Ok(DestinationDecision::WriteTo(dest)) => dest,
+                                Err(err) if err.kind() == std::io::ErrorKind::IsADirectory => {
+                                    write_json_line(
+                                        w,
+                                        &DirFileStartAck {
+                                            ok: false,
+                                            status: "path_conflict".to_string(),
+                                            offset: 0,
+                                        },
+                                    )
+                                    .await?;
+                                    anyhow::bail!("destination path is a directory");
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    write_json_line(
+                                        w,
+                                        &DirFileStartAck {
+                                            ok: false,
+                                            status: "path_in_use".to_string(),
+                                            offset: 0,
+                                        },
+                                    )
+                                    .await?;
+                                    anyhow::bail!("destination path in use");
+                                }
+                                Err(err) => return Err(err.into()),
+                            };
+
+                            // Re-verify resolved destination (in case AutoRename picked a sibling).
+                            if let Ok(rel_final) = final_path.strip_prefix(&meta.save_root)
+                                && let Err(code) =
+                                    ensure_no_symlink_escape(&meta.save_root, rel_final).await
+                            {
+                                write_json_line(
+                                    w,
+                                    &DirFileStartAck {
+                                        ok: false,
+                                        status: code.to_string(),
+                                        offset: 0,
+                                    },
+                                )
+                                .await?;
+                                anyhow::bail!("symlink escape rejected on final path: {code}");
+                            }
+
+                            if total_bytes > 0
+                                && let Err(code) = check_free_space(
+                                    &meta.save_root,
+                                    total_bytes,
+                                    limits.min_free_space_reserve_bytes,
+                                    limits.free_space_override_bytes,
+                                )
+                            {
+                                write_json_line(
+                                    w,
+                                    &DirFileStartAck {
+                                        ok: false,
+                                        status: code.to_string(),
+                                        offset: 0,
+                                    },
+                                )
+                                .await?;
+                                anyhow::bail!("insufficient space for file");
+                            }
+
+                            let part_path = part_path_for(&final_path);
+                            if let Ok(pm) = tokio::fs::symlink_metadata(&part_path).await
+                                && pm.file_type().is_symlink()
+                            {
+                                write_json_line(
+                                    w,
+                                    &DirFileStartAck {
+                                        ok: false,
+                                        status: "symlink_escape".to_string(),
+                                        offset: 0,
+                                    },
+                                )
+                                .await?;
+                                anyhow::bail!("part path is a symlink");
+                            }
+
+                            {
+                                let mut locked = active_dir_paths.lock().await;
+                                if locked.contains(&part_path) || locked.contains(&final_path) {
+                                    write_json_line(
+                                        w,
+                                        &DirFileStartAck {
+                                            ok: false,
+                                            status: "path_in_use".to_string(),
+                                            offset: 0,
+                                        },
+                                    )
+                                    .await?;
+                                    anyhow::bail!("destination path already reserved");
+                                }
+                                locked.insert(part_path.clone());
+                                locked.insert(final_path.clone());
+                            }
+
+                            // Clean up any stale previous active_file belonging to a different file.
+                            if let Some(prev) = meta.active_file.take()
+                                && prev.part_path != part_path
+                            {
+                                let _ = tokio::fs::remove_file(&prev.part_path).await;
+                            }
+
+                            let f = match tokio::fs::OpenOptions::new()
+                                .create(true)
+                                .truncate(true)
+                                .write(true)
+                                .read(true)
+                                .open(&part_path)
+                                .await
+                            {
+                                Ok(f) => f,
+                                Err(err) => {
+                                    release_dir_paths(&active_dir_paths, &part_path, &final_path)
+                                        .await;
+                                    return Err(err.into());
+                                }
+                            };
+                            (part_path, final_path, 0u64, "fresh", f)
+                        };
+
+                    // Stream body and always release active_dir_paths on exit.
+                    let file_transfer_res: Result<()> = async {
+                        meta.active_file = Some(ActivePartialFile {
+                            rel_path: safe_rel.clone(),
+                            segment_index,
+                            total_bytes,
+                            blake3_expected: blake3_expected.clone(),
+                            part_path: part_path.clone(),
+                            final_path: final_path.clone(),
+                            bytes_received: start_offset,
+                        });
+                        meta.updated_unix = now_unix();
+                        meta.expires_unix = meta.updated_unix.saturating_add(ttl_secs);
+                        // Flush active_file to meta.json immediately for large files (>= 1 MiB)
+                        // or resumed files; small files always flush on EOF/disconnect or batch boundary.
+                        if total_bytes >= DIR_CHECKPOINT_INTERVAL_BYTES || start_offset > 0 {
+                            dir_store.save_meta_async(&meta).await?;
+                        }
+
+                        write_json_line(
+                            w,
+                            &DirFileStartAck {
+                                ok: true,
+                                status: start_status.to_string(),
+                                offset: start_offset,
+                            },
+                        )
+                        .await?;
+
+                        let mut bytes_received = start_offset;
+                        let mut since_cp = 0u64;
+                        let mut read_err: Option<anyhow::Error> = None;
+
+                        while bytes_received < total_bytes {
+                            let want =
+                                (total_bytes - bytes_received).min(buf.len() as u64) as usize;
+                            let r_res = tokio::time::timeout(
+                                limits.body_idle_timeout,
+                                reader.read(&mut buf[..want]),
+                            )
+                            .await;
+                            match r_res {
+                                Err(_) => {
+                                    read_err = Some(anyhow::anyhow!(
+                                        "dir file read timed out at {bytes_received}/{total_bytes}"
+                                    ));
+                                    break;
+                                }
+                                Ok(Ok(0)) => {
+                                    read_err = Some(anyhow::anyhow!(
+                                        "dir file EOF at {bytes_received}/{total_bytes}"
+                                    ));
+                                    break;
+                                }
+                                Ok(Ok(n)) => {
+                                    if let Err(err) = file.write_all(&buf[..n]).await {
+                                        read_err = Some(err.into());
+                                        break;
+                                    }
+                                    bytes_received += n as u64;
+                                    since_cp += n as u64;
+                                    if since_cp >= DIR_CHECKPOINT_INTERVAL_BYTES {
+                                        let _ = file.flush().await;
+                                        since_cp = 0;
+                                        if let Some(a) = meta.active_file.as_mut() {
+                                            a.bytes_received = bytes_received;
+                                        }
+                                        let ts = now_unix();
+                                        meta.updated_unix = ts;
+                                        meta.expires_unix = ts.saturating_add(ttl_secs);
+                                        let _ = dir_store.save_meta_async(&meta).await;
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    read_err = Some(err.into());
+                                    break;
+                                }
+                            }
+                        }
+
+                        file.flush().await?;
+                        drop(file);
+
+                        if let Some(err) = read_err {
+                            // Preserve `.sff.part` and durably save exact offset for resumption.
+                            if let Some(a) = meta.active_file.as_mut() {
+                                a.bytes_received = bytes_received;
+                            }
+                            let ts = now_unix();
+                            meta.updated_unix = ts;
+                            meta.expires_unix = ts.saturating_add(ttl_secs);
+                            let _ = dir_store.save_meta_async(&meta).await;
+                            return Err(err);
+                        }
+
+                        // Mandatory final BLAKE3 integrity verification before atomic commit.
+                        let digest = hash_file_blake3(&part_path).await?;
+                        if !digest.blake3_hex.eq_ignore_ascii_case(&blake3_expected) {
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            meta.active_file = None;
+                            meta.updated_unix = now_unix();
+                            let _ = dir_store.save_meta_async(&meta).await;
+                            let _ = write_json_line(
+                                w,
+                                &DirFileFinalAck {
+                                    ok: false,
+                                    status: "blake3_mismatch".to_string(),
+                                    blake3_hex: None,
+                                },
+                            )
+                            .await;
+                            anyhow::bail!("BLAKE3 mismatch on directory transfer file");
+                        }
+
+                        if let Err(err) = finalize_part(&part_path, &final_path).await {
+                            let _ = write_json_line(
+                                w,
+                                &DirFileFinalAck {
+                                    ok: false,
+                                    status: "finalize_failed".to_string(),
+                                    blake3_hex: None,
+                                },
+                            )
+                            .await;
+                            return Err(err.into());
+                        }
+
+                        let rec = CompletedFileRecord {
+                            rel_path: safe_rel.clone(),
+                            size: total_bytes,
+                            blake3_hex: digest.blake3_hex.clone(),
+                            final_path: final_path.clone(),
+                        };
+                        dir_store
+                            .append_segment_completed_async(&meta.transfer_id, segment_index, &rec)
+                            .await?;
+                        cached_completed.insert(safe_rel.clone(), rec);
+
+                        meta.active_file = None;
+                        meta.files_committed = meta.files_committed.saturating_add(1);
+                        meta.bytes_committed = meta.bytes_committed.saturating_add(total_bytes);
+                        let ts = now_unix();
+                        meta.updated_unix = ts;
+                        meta.expires_unix = ts.saturating_add(ttl_secs);
+                        files_since_meta_sync = files_since_meta_sync.saturating_add(1);
+                        if total_bytes >= DIR_CHECKPOINT_INTERVAL_BYTES
+                            || files_since_meta_sync >= 64
+                        {
+                            files_since_meta_sync = 0;
+                            dir_store
+                                .sync_segment_journal_async(&meta.transfer_id, segment_index)
+                                .await;
+                            dir_store.save_meta_async(&meta).await?;
+                        }
+
+                        let _ = events_tx
+                            .send(FastEvent::FileSaved {
+                                rel_path: safe_rel,
+                                path: final_path.clone(),
+                                bytes: total_bytes,
+                                blake3_hex: digest.blake3_hex.clone(),
+                                streams: 1,
+                            })
+                            .await;
+
+                        write_json_line(
+                            w,
+                            &DirFileFinalAck {
+                                ok: true,
+                                status: "committed".to_string(),
+                                blake3_hex: Some(digest.blake3_hex),
+                            },
+                        )
+                        .await?;
+                        Ok(())
+                    }
+                    .await;
+
+                    release_dir_paths(&active_dir_paths, &part_path, &final_path).await;
+                    file_transfer_res?;
+                }
+                DirCommand::SegmentComplete { segment_index } => {
+                    if meta.active_file.is_some() {
+                        write_ack(w, false, "manifest_invalid").await?;
+                        anyhow::bail!("cannot commit segment while partial file is active");
+                    }
+                    if segment_index > meta.next_expected_segment {
+                        write_ack(w, false, "segment_out_of_order").await?;
+                        anyhow::bail!("cannot commit out-of-order segment");
+                    }
+                    meta.next_expected_segment =
+                        meta.next_expected_segment.max(segment_index.saturating_add(1));
+                    let ts = now_unix();
+                    meta.updated_unix = ts;
+                    meta.expires_unix = ts.saturating_add(ttl_secs);
+                    files_since_meta_sync = 0;
+                    dir_store
+                        .sync_segment_journal_async(&meta.transfer_id, segment_index)
+                        .await;
+                    dir_store.save_meta_async(&meta).await?;
+                    write_ack(w, true, "segment_committed").await?;
+                }
+                DirCommand::Finish => {
+                    if !meta.final_segment_received || meta.active_file.is_some() {
+                        write_ack(w, false, "manifest_invalid").await?;
+                        anyhow::bail!("cannot finish incomplete directory transfer");
+                    }
+                    meta.state = TransferLifecycleState::Completed;
+                    meta.updated_unix = now_unix();
+                    dir_store.save_meta_async(&meta).await?;
+                    dir_store.remove_segment_journals(&meta.transfer_id).await;
+                    let _ = events_tx
+                        .send(FastEvent::DirTransferCompleted {
+                            transfer_id: meta.transfer_id.clone(),
+                            files_committed: meta.files_committed,
+                            files_skipped: meta.files_skipped,
+                            directories_created: meta.directories_created,
+                            bytes_committed: meta.bytes_committed,
+                        })
+                        .await;
+                    write_ack(w, true, "completed").await?;
+                    break;
+                }
+                DirCommand::Cancel { delete_partials } => {
+                    if let Some(active) = meta.active_file.take()
+                        && delete_partials
+                    {
+                        let _ = tokio::fs::remove_file(&active.part_path).await;
+                    }
+                    meta.state = TransferLifecycleState::Cancelled;
+                    meta.updated_unix = now_unix();
+                    dir_store.save_meta_async(&meta).await?;
+                    if delete_partials {
+                        dir_store.remove_segment_journals(&meta.transfer_id).await;
+                    }
+                    write_ack(w, true, "cancelled").await?;
+                    break;
+                }
+            }
+        }
+
+        if meta.state == TransferLifecycleState::Active && files_since_meta_sync > 0 {
+            if let Some(seg) = cached_seg_idx {
+                dir_store
+                    .sync_segment_journal_async(&meta.transfer_id, seg)
+                    .await;
+            }
+            let _ = dir_store.save_meta_async(&meta).await;
+        }
+
+        Ok(())
+    }
+    .await;
+
+    active_dir_transfers.lock().await.remove(&transfer_id);
+    session_result
 }
 
 async fn read_ack<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<FastAck> {

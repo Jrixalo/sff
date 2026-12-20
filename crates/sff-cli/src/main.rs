@@ -2,12 +2,16 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use sff_core::bug_report::{generate_bug_report, new_issue_url};
 use sff_core::device_cert::DeviceIdentity;
+use sff_core::dir_transfer::{
+    DirTransferOptions, DirTransferStore, RetryPolicy, SenderTransferStore, SymlinkPolicy,
+    cancel_remote_directory_transfer, send_directory_resumable,
+};
 use sff_core::env_detect::{
     DesktopEnv, detect_desktop_env, detect_distro, detect_file_managers, detect_install_kind,
 };
 use sff_core::fast_mode::{
-    DEFAULT_FAST_PORT, DEFAULT_STREAMS, FastEvent, collect_entries, send_batch_fast,
-    send_file_parallel, send_text_fast, start_fast_server_on,
+    DEFAULT_FAST_PORT, DEFAULT_STREAMS, FastEvent, send_file_parallel, send_text_fast,
+    start_fast_server_with_state,
 };
 use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, cache_dir, config_dir, data_dir};
 use sff_core::integrity::{ConflictPolicy, hash_file_blake3};
@@ -23,7 +27,9 @@ use sff_core::resume::{
     DEFAULT_RESUME_PORT, ResumeStore, send_file_resumable, start_resume_server_on,
 };
 use sff_core::settings::Settings;
-use sff_core::sidecar_tls::{SidecarAuthConfig, SidecarLimits};
+use sff_core::sidecar_tls::{
+    DEFAULT_MANIFEST_SEGMENT_ENTRIES, SidecarAuthConfig, SidecarLimits,
+};
 use sff_core::stats::{format_bytes_mb, format_eta, format_speed_mbps};
 use sff_core::sysinfo::collect_system_info;
 use sff_core::updater::{
@@ -203,6 +209,9 @@ enum Commands {
         /// Explicit bind IP address for experimental sidecar listeners (e.g. 127.0.0.1 or ::1 for isolated local testing).
         #[arg(long)]
         sidecar_bind: Option<IpAddr>,
+        /// Maximum accepted individual file size in GiB for experimental sidecars (default 1024 = 1 TiB).
+        #[arg(long, default_value_t = 1024)]
+        max_file_gib: u64,
     },
     /// Share files over the Protocol v2.2 browser reverse-transfer (download) URL.
     Share {
@@ -256,6 +265,18 @@ enum Commands {
         /// Parallel TCP stream count for large files in `sff-v1` fast mode.
         #[arg(long, default_value_t = DEFAULT_STREAMS)]
         streams: usize,
+        /// Optional persistent transfer ID for resumable directory transfers (`--fast-port`).
+        #[arg(long)]
+        transfer_id: Option<String>,
+        /// Maximum manifest entries per streamed segment for large directory transfers (default 10000).
+        #[arg(long, default_value_t = DEFAULT_MANIFEST_SEGMENT_ENTRIES)]
+        segment_size: usize,
+        /// Maximum automatic retries per file on transient connection drops (`--fast-port` directory engine).
+        #[arg(long, default_value_t = 5)]
+        max_retries: u32,
+        /// Reject symlinks instead of skipping them during directory transfers.
+        #[arg(long)]
+        reject_symlinks: bool,
     },
 }
 
@@ -308,12 +329,35 @@ enum PeerCommands {
 
 #[derive(Debug, Subcommand)]
 enum ResumeCommands {
-    /// List paused/resumable `.sff.part` transfers.
+    /// List paused/resumable single-file and directory transfer checkpoints.
     List,
-    /// Remove stale entries (or delete all partial files with --delete-files).
+    /// Remove stale/expired entries (or delete all partial files and checkpoints with --delete-files).
     Clean {
         #[arg(long)]
         delete_files: bool,
+        /// Only prune expired directory transfer checkpoints.
+        #[arg(long)]
+        expired_only: bool,
+    },
+    /// Cancel a persistent directory transfer checkpoint locally (and optionally on a remote peer).
+    Cancel {
+        /// Persistent transfer ID to cancel.
+        transfer_id: String,
+        /// Delete partial `.sff.part` files and segment journals.
+        #[arg(long)]
+        delete_files: bool,
+        /// Optional remote peer target (alias, IP, or [IPv6]:port) to also cancel over mTLS.
+        #[arg(long)]
+        target: Option<String>,
+        /// Remote `sff-v1` fast port when cancelling remotely.
+        #[arg(long)]
+        fast_port: Option<u16>,
+        /// Optional PIN for remote cancellation.
+        #[arg(long)]
+        pin: Option<String>,
+        /// Expected SHA-256 fingerprint for remote TLS pinning.
+        #[arg(long)]
+        fingerprint: Option<String>,
     },
 }
 
@@ -809,32 +853,139 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Resume { action } => {
-            let mut store = ResumeStore::load(&resolve_data_dir()?)?;
+            let data = resolve_data_dir()?;
+            let mut store = ResumeStore::load(&data)?;
+            let dir_rx_store = DirTransferStore::new(&data);
+            let dir_tx_store = SenderTransferStore::new(&data);
             match action {
                 ResumeCommands::List => {
-                    if store.entries.is_empty() {
+                    let rx_dirs = dir_rx_store.list_transfers();
+                    let tx_dirs = dir_tx_store.list();
+                    if store.entries.is_empty() && rx_dirs.is_empty() && tx_dirs.is_empty() {
                         println!("No interrupted transfers saved.");
                     } else {
-                        for e in &store.entries {
-                            let pct = if e.total_bytes > 0 {
-                                (e.bytes_received as f64 / e.total_bytes as f64) * 100.0
-                            } else {
-                                0.0
-                            };
-                            println!(
-                                "{pct:5.1}%  {}/{}  {}  part:{}",
-                                format_bytes_mb(e.bytes_received),
-                                format_bytes_mb(e.total_bytes),
-                                e.file_name,
-                                e.part_path.display()
-                            );
+                        if !store.entries.is_empty() {
+                            println!("Single-file resume entries:");
+                            for e in &store.entries {
+                                let pct = if e.total_bytes > 0 {
+                                    (e.bytes_received as f64 / e.total_bytes as f64) * 100.0
+                                } else {
+                                    0.0
+                                };
+                                println!(
+                                    "  {pct:5.1}%  {}/{}  {}  part:{}",
+                                    format_bytes_mb(e.bytes_received),
+                                    format_bytes_mb(e.total_bytes),
+                                    e.file_name,
+                                    e.part_path.display()
+                                );
+                            }
+                        }
+                        if !rx_dirs.is_empty() {
+                            println!("Directory receive checkpoints:");
+                            for cp in &rx_dirs {
+                                let active_note = cp
+                                    .active_file
+                                    .as_ref()
+                                    .map(|a| {
+                                        format!(
+                                            " active:{} ({}/{})",
+                                            a.rel_path,
+                                            format_bytes_mb(a.bytes_received),
+                                            format_bytes_mb(a.total_bytes)
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                println!(
+                                    "  {}  [{:?}]  files:{} skipped:{} dirs:{} committed:{} seg:{}{}",
+                                    cp.transfer_id,
+                                    cp.state,
+                                    cp.files_committed,
+                                    cp.files_skipped,
+                                    cp.directories_created,
+                                    format_bytes_mb(cp.bytes_committed),
+                                    cp.next_expected_segment,
+                                    active_note
+                                );
+                            }
+                        }
+                        if !tx_dirs.is_empty() {
+                            println!("Directory send checkpoints:");
+                            for cp in &tx_dirs {
+                                println!(
+                                    "  {}  [{:?}]  target:{}  files:{} skipped:{} sent:{}",
+                                    cp.transfer_id,
+                                    cp.state,
+                                    cp.target_addr,
+                                    cp.files_sent,
+                                    cp.files_skipped,
+                                    format_bytes_mb(cp.bytes_transferred),
+                                );
+                            }
                         }
                     }
                 }
-                ResumeCommands::Clean { delete_files } => {
-                    let removed = store.clean(delete_files);
-                    store.save()?;
-                    println!("Cleaned {removed} resume entr{}.", if removed == 1 { "y" } else { "ies" });
+                ResumeCommands::Clean {
+                    delete_files,
+                    expired_only,
+                } => {
+                    let removed_single = if expired_only {
+                        0
+                    } else {
+                        let r = store.clean(delete_files);
+                        store.save()?;
+                        r
+                    };
+                    let removed_rx = dir_rx_store.clean(delete_files, expired_only);
+                    let removed_tx = dir_tx_store.clean(delete_files, expired_only);
+                    println!(
+                        "Cleaned {removed_single} single-file entr{}, {removed_rx} receive checkpoint(s), and {removed_tx} send checkpoint(s).",
+                        if removed_single == 1 { "y" } else { "ies" }
+                    );
+                }
+                ResumeCommands::Cancel {
+                    transfer_id,
+                    delete_files,
+                    target,
+                    fast_port,
+                    pin,
+                    fingerprint,
+                } => {
+                    let mut touched = false;
+                    if dir_rx_store
+                        .cancel_transfer(&transfer_id, None, delete_files)
+                        .await
+                        .is_ok()
+                    {
+                        println!("Cancelled local receive checkpoint {transfer_id}.");
+                        touched = true;
+                    }
+                    if dir_tx_store.cancel_local(&transfer_id)? {
+                        println!("Cancelled local send checkpoint {transfer_id}.");
+                        touched = true;
+                    }
+                    if let Some(target_str) = target {
+                        let id = DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?;
+                        let peers = PeerStore::load(&data)?;
+                        let (ip, dest_port, expected_fp) =
+                            resolve_text_target(&target_str, fast_port, fingerprint, &peers)?;
+                        let addr =
+                            format!("{}:{dest_port}", sff_core::protocol::format_url_host(&ip));
+                        cancel_remote_directory_transfer(
+                            &id,
+                            &addr,
+                            expected_fp.as_deref(),
+                            pin.as_deref(),
+                            &transfer_id,
+                            delete_files,
+                        )
+                        .await?;
+                        println!("Cancelled remote transfer {transfer_id} on {addr}.");
+                        touched = true;
+                    }
+                    if !touched {
+                        anyhow::bail!("no checkpoint found for transfer_id '{transfer_id}'");
+                    }
                 }
             }
         }
@@ -1112,11 +1263,23 @@ async fn main() -> Result<()> {
             resume_port,
             fast_port,
             sidecar_bind,
+            max_file_gib,
         } => {
             if sidecar_bind.is_some() && resume_port.is_none() && fast_port.is_none() {
                 eprintln!(
                     "Note: --sidecar-bind has no effect unless --resume-port or --fast-port is also enabled."
                 );
+            }
+            let max_file_bytes = max_file_gib
+                .max(1)
+                .checked_mul(1024 * 1024 * 1024)
+                .context("--max-file-gib value overflows u64 bytes")?;
+            let mut sidecar_limits = SidecarLimits {
+                max_file_bytes,
+                ..SidecarLimits::default()
+            };
+            if sidecar_limits.max_transfer_bytes < max_file_bytes {
+                sidecar_limits.max_transfer_bytes = max_file_bytes;
             }
             let id = Arc::new(DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?);
             let data = resolve_data_dir()?;
@@ -1164,7 +1327,7 @@ async fn main() -> Result<()> {
                         dest_dir.clone(),
                         conflict_policy,
                         sidecar_auth.clone(),
-                        SidecarLimits::default(),
+                        sidecar_limits.clone(),
                         resume_store,
                         res_rx_tx,
                     )
@@ -1177,13 +1340,14 @@ async fn main() -> Result<()> {
             let (fast_tx, mut fast_rx) = mpsc::channel(32);
             let fast_srv = if let Some(fport) = fast_port {
                 Some(
-                    start_fast_server_on(
+                    start_fast_server_with_state(
                         sidecar_bind,
                         fport,
                         dest_dir.clone(),
+                        data.clone(),
                         conflict_policy,
                         sidecar_auth,
-                        SidecarLimits::default(),
+                        sidecar_limits,
                         fast_tx,
                     )
                     .await?,
@@ -1262,6 +1426,18 @@ async fn main() -> Result<()> {
                                         truncate_chars(&blake3_hex, 16)
                                     );
                                 }
+                                FastEvent::DirTransferCompleted {
+                                    transfer_id,
+                                    files_committed,
+                                    files_skipped,
+                                    directories_created,
+                                    bytes_committed,
+                                } => {
+                                    println!(
+                                        "DIR COMPLETE [{transfer_id}]: {files_committed} file(s) ({}), {files_skipped} skipped, {directories_created} dir(s)",
+                                        format_bytes_mb(bytes_committed)
+                                    );
+                                }
                             }
                         }
                         else => break,
@@ -1322,6 +1498,10 @@ async fn main() -> Result<()> {
             resume_port,
             fast_port,
             streams,
+            transfer_id,
+            segment_size,
+            max_retries,
+            reject_symlinks,
         } => {
             if fast_port.is_some() && resume_port.is_some() {
                 anyhow::bail!("cannot combine --fast-port and --resume-port in the same send");
@@ -1380,7 +1560,7 @@ async fn main() -> Result<()> {
             if let Some(fport) = fast_port {
                 let addr = format!("{}:{fport}", sff_core::protocol::format_url_host(&ip));
                 let fast_start = Instant::now();
-                if paths.len() == 1 && paths[0].is_file() {
+                if paths.len() == 1 && paths[0].is_file() && transfer_id.is_none() {
                     let (bytes, used) = send_file_parallel(
                         &id,
                         &addr,
@@ -1398,21 +1578,96 @@ async fn main() -> Result<()> {
                         format_speed_mbps(e2e_bps)
                     );
                 } else {
-                    let entries = collect_entries(&paths)?;
-                    let (count, total) = send_batch_fast(
+                    let cancel = sff_core::dir_transfer::CancellationToken::new();
+                    let cancel_sig = cancel.clone();
+                    let sig_task = tokio::spawn(async move {
+                        if wait_for_shutdown_signal().await.is_ok() {
+                            cancel_sig.cancel();
+                        }
+                    });
+                    let throttle = Arc::new(StdMutex::new(CliProgressThrottle::new(
+                        Duration::from_millis(100),
+                    )));
+                    let throttle_cb = throttle.clone();
+                    let iface_clone = interface.clone();
+                    let outcome = send_directory_resumable(
                         &id,
                         &addr,
                         expected_fp.as_deref(),
-                        pin.as_deref(),
-                        &id.alias,
-                        &entries,
+                        &paths,
+                        DirTransferOptions {
+                            transfer_id,
+                            state_dir: Some(resolve_data_dir()?),
+                            pin,
+                            interface: interface.clone(),
+                            segment_max_entries: segment_size.max(1),
+                            symlink_policy: if reject_symlinks {
+                                SymlinkPolicy::Reject
+                            } else {
+                                SymlinkPolicy::Skip
+                            },
+                            retry_policy: RetryPolicy {
+                                max_retries_per_file: max_retries,
+                                ..RetryPolicy::default()
+                            },
+                            cancel,
+                            cancel_deletes_partials: false,
+                            ..DirTransferOptions::default()
+                        },
+                        move |p| {
+                            let final_tick = p.current_file.is_empty();
+                            let done_flag = if final_tick { p.bytes_total_known } else { p.bytes_done };
+                            let total_flag = p.bytes_total_known.max(1);
+                            if !final_tick
+                                && !throttle_cb.lock().unwrap().should_emit_at(
+                                    done_flag.min(total_flag.saturating_sub(1)),
+                                    total_flag,
+                                    Instant::now(),
+                                )
+                            {
+                                return;
+                            }
+                            let if_txt = iface_clone
+                                .as_deref()
+                                .map(|i| format!(" · {i}"))
+                                .unwrap_or_default();
+                            eprint!(
+                                "\rseg:{} · files:{} (+{} skipped) · {} · {} (avg {}) · retries:{}{}   ",
+                                p.segment_index,
+                                p.files_sent,
+                                p.files_skipped,
+                                format_bytes_mb(p.bytes_done),
+                                format_speed_mbps(p.instant_bps),
+                                format_speed_mbps(p.average_bps),
+                                p.reconnects,
+                                if_txt
+                            );
+                            let _ = io::stderr().flush();
+                        },
                     )
-                    .await?;
-                    let e2e_bps = total as f64 / fast_start.elapsed().as_secs_f64().max(1e-9);
+                    .await;
+                    sig_task.abort();
+                    eprintln!();
+                    let outcome = outcome?;
+                    let resume_note = if outcome.bytes_resumed > 0 {
+                        format!(", resumed {}", format_bytes_mb(outcome.bytes_resumed))
+                    } else {
+                        String::new()
+                    };
+                    let skip_note = if outcome.files_skipped > 0 {
+                        format!(", {} skipped", outcome.files_skipped)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "Sent {count} file(s) ({}) batched via mTLS sff-v1 to {addr} — end-to-end: {}",
-                        format_bytes_mb(total),
-                        format_speed_mbps(e2e_bps)
+                        "Sent {} file(s) ({}, {} dir(s), {} segment(s){skip_note}{resume_note}) via mTLS sff-v1 dir-engine [{}] to {addr} — upload: {}, end-to-end: {}",
+                        outcome.files_sent,
+                        format_bytes_mb(outcome.bytes_transferred),
+                        outcome.directories_created,
+                        outcome.segments_sent,
+                        outcome.transfer_id,
+                        format_speed_mbps(outcome.upload_bps),
+                        format_speed_mbps(outcome.end_to_end_bps),
                     );
                 }
                 return Ok(());

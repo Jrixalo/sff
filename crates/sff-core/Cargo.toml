@@ -27,3 +27,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.24", features = ["v4"] }
 webpki-roots = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

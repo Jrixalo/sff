@@ -8,6 +8,9 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use sff_core::device_cert::DeviceIdentity;
+use sff_core::dir_transfer::{
+    CancellationToken, DirTransferOptions, send_directory_resumable,
+};
 use sff_core::env_detect::detect_install_kind;
 use sff_core::fast_mode::{DEFAULT_FAST_PORT, collect_entries, send_text_fast};
 use sff_core::history::{HistoryEntry, HistoryStore, TransferDirection};
@@ -52,16 +55,19 @@ enum ListenerState {
 struct QueuedFile {
     path: PathBuf,
     size: Option<u64>,
+    is_dir: bool,
 }
 
 struct SendOutcomeUi {
     files_sent: usize,
     skipped_files: usize,
+    directories_created: u64,
     total_bytes: u64,
     average_bps: f64,
     label: String,
     sent_files: Vec<(PathBuf, u64)>,
     protocol_used: ProtocolType,
+    via_dir_engine: bool,
 }
 
 enum UiEvent {
@@ -136,6 +142,7 @@ struct SharedState {
     server: Arc<TokioMutex<Option<RunningReceiveServer>>>,
     ui_tx: mpsc::Sender<UiEvent>,
     sending: bool,
+    active_send_cancel: Option<CancellationToken>,
     clipboard_sending: bool,
     listener_state: ListenerState,
     closing: bool,
@@ -227,25 +234,23 @@ fn expand_paths_to_queued_files(paths: Vec<PathBuf>) -> (Vec<QueuedFile>, usize)
     let mut out = Vec::new();
     let mut skipped = 0usize;
     for path in paths {
-        match std::fs::metadata(&path) {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => skipped += 1,
             Ok(meta) if meta.is_file() => {
                 out.push(QueuedFile {
                     path,
                     size: Some(meta.len()),
+                    is_dir: false,
                 });
             }
-            Ok(meta) if meta.is_dir() => match collect_entries(std::slice::from_ref(&path)) {
-                Ok(entries) => {
-                    for (abs, _) in entries {
-                        let sz = std::fs::metadata(&abs).ok().map(|m| m.len());
-                        out.push(QueuedFile {
-                            path: abs,
-                            size: sz,
-                        });
-                    }
-                }
-                Err(_) => skipped += 1,
-            },
+            Ok(meta) if meta.is_dir() => {
+                // Keep directories intact without eagerly walking tens of thousands of files on queue.
+                out.push(QueuedFile {
+                    path,
+                    size: None,
+                    is_dir: true,
+                });
+            }
             _ => skipped += 1,
         }
     }
@@ -389,16 +394,20 @@ fn rebuild_selected_files(list: &gtk4::ListBox, files: &[QueuedFile]) {
         return;
     }
 
-    for item in files {
+    const MAX_VISIBLE_ROWS: usize = 200;
+    for item in files.iter().take(MAX_VISIBLE_ROWS) {
         let name = item
             .path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| item.path.display().to_string());
-        let size = item
-            .size
-            .map(format_bytes_mb)
-            .unwrap_or_else(|| "unknown".to_string());
+        let badge = if item.is_dir {
+            "folder".to_string()
+        } else {
+            item.size
+                .map(format_bytes_mb)
+                .unwrap_or_else(|| "unknown".to_string())
+        };
         let row = adw::ActionRow::builder()
             .title(&name)
             .subtitle(
@@ -409,7 +418,15 @@ fn rebuild_selected_files(list: &gtk4::ListBox, files: &[QueuedFile]) {
             )
             .use_markup(false)
             .build();
-        row.add_suffix(&make_pill(&size, false));
+        row.add_suffix(&make_pill(&badge, item.is_dir));
+        list.append(&row);
+    }
+    if files.len() > MAX_VISIBLE_ROWS {
+        let row = adw::ActionRow::builder()
+            .title(format!("… and {} more item(s)", files.len() - MAX_VISIBLE_ROWS))
+            .subtitle("Queued for transfer")
+            .use_markup(false)
+            .build();
         list.append(&row);
     }
 }
@@ -900,6 +917,7 @@ fn build_ui(
         server: Arc::new(TokioMutex::new(None)),
         ui_tx: ui_tx.clone(),
         sending: false,
+        active_send_cancel: None,
         clipboard_sending: false,
         listener_state: ListenerState::Stopped,
         closing: false,
@@ -1034,11 +1052,14 @@ fn build_ui(
     pick_row.set_halign(gtk4::Align::Center);
     let choose_btn = gtk4::Button::with_label("Choose Files");
     choose_btn.add_css_class("sff-soft-btn");
+    let choose_folder_btn = gtk4::Button::with_label("Choose Folder");
+    choose_folder_btn.add_css_class("sff-soft-btn");
     let clear_files_btn = gtk4::Button::with_label("Clear");
     clear_files_btn.add_css_class("sff-soft-btn");
     let clip_btn = gtk4::Button::with_label("Send Clipboard");
     clip_btn.add_css_class("sff-soft-btn");
     pick_row.append(&choose_btn);
+    pick_row.append(&choose_folder_btn);
     pick_row.append(&clip_btn);
     pick_row.append(&clear_files_btn);
     drop_zone.append(&drop_label);
@@ -1051,6 +1072,18 @@ fn build_ui(
     rebuild_selected_files(&files_list, &state.borrow().selected_files);
     send_card.append(&files_list);
 
+    // Explicit opt-in experimental resumable folder engine toggle (OFF by default; LocalSend v2.2 stays default).
+    let dir_engine_list = gtk4::ListBox::new();
+    dir_engine_list.add_css_class("boxed-list");
+    dir_engine_list.set_selection_mode(gtk4::SelectionMode::None);
+    let dir_engine_row = adw::SwitchRow::builder()
+        .title("Resumable folder engine (experimental mTLS)")
+        .subtitle("Off uses standard LocalSend v2.2; On streams folders with checkpoints over peer fast-port (53319)")
+        .active(false)
+        .build();
+    dir_engine_list.append(&dir_engine_row);
+    send_card.append(&dir_engine_list);
+
     // Target + action row
     let target_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let target_entry = gtk4::Entry::builder()
@@ -1061,9 +1094,13 @@ fn build_ui(
     discover_btn.add_css_class("sff-soft-btn");
     let send_btn = gtk4::Button::with_label("Send");
     send_btn.add_css_class("suggested-action");
+    let cancel_send_btn = gtk4::Button::with_label("Cancel");
+    cancel_send_btn.add_css_class("destructive-action");
+    cancel_send_btn.set_visible(false);
     target_row.append(&target_entry);
     target_row.append(&discover_btn);
     target_row.append(&send_btn);
+    target_row.append(&cancel_send_btn);
     send_card.append(&target_row);
 
     // Progress bar + live MB/s ETA
@@ -1565,6 +1602,49 @@ fn build_ui(
 
     {
         let st = state.clone();
+        let win = window.clone();
+        choose_folder_btn.connect_clicked(move |_| {
+            let dialog = gtk4::FileDialog::builder()
+                .title("Choose folder to send")
+                .build();
+            let st2 = st.clone();
+            dialog.select_folder(Some(&win), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res {
+                    let (paths, non_local) = match file.path() {
+                        Some(p) => (vec![p], 0usize),
+                        None => (Vec::new(), 1usize),
+                    };
+                    let (rt_c, tx_c) = {
+                        let g = st2.borrow();
+                        (g.rt.clone(), g.ui_tx.clone())
+                    };
+                    rt_c.spawn_blocking(move || {
+                        let (files, skipped_local) = expand_paths_to_queued_files(paths);
+                        let _ = tx_c.send(UiEvent::FilesQueued {
+                            files,
+                            skipped_non_local: non_local + skipped_local,
+                            source_label: "folder picker",
+                        });
+                    });
+                }
+            });
+        });
+    }
+
+    {
+        let st = state.clone();
+        let ov = toast_overlay.clone();
+        cancel_send_btn.connect_clicked(move |btn| {
+            if let Some(cancel) = st.borrow().active_send_cancel.as_ref() {
+                cancel.cancel();
+                btn.set_sensitive(false);
+                show_toast(&ov, "Cancelling transfer (checkpoint preserved for resume)…");
+            }
+        });
+    }
+
+    {
+        let st = state.clone();
         let fl = files_list.clone();
         clear_files_btn.connect_clicked(move |_| {
             let mut guard = st.borrow_mut();
@@ -1767,8 +1847,11 @@ fn build_ui(
         let ov = toast_overlay.clone();
         let te = target_entry.clone();
         let sb = send_btn.clone();
+        let csb = cancel_send_btn.clone();
+        let der = dir_engine_row.clone();
         let pb = send_progress.clone();
         let sl = send_stats_label.clone();
+        let s_ref = settings.clone();
         send_btn.connect_clicked(move |_| {
             let target = te.text().to_string();
             if target.trim().is_empty() {
@@ -1791,7 +1874,7 @@ fn build_ui(
                 return;
             }
             if queued.is_empty() {
-                show_toast(&ov, "Choose or drop at least one file");
+                show_toast(&ov, "Choose or drop at least one file or folder");
                 return;
             }
             let Some(id) = id_opt else {
@@ -1799,6 +1882,8 @@ fn build_ui(
                 return;
             };
 
+            let use_dir_engine = der.is_active();
+            let configured_fast_port = s_ref.borrow().fast_port.unwrap_or(DEFAULT_FAST_PORT);
             let mut store_tmp = PeerStore::default();
             store_tmp.peers = peers;
             let (ip, port, proto, fp, label) = if let Some(p) = store_tmp.resolve(&target) {
@@ -1810,7 +1895,12 @@ fn build_ui(
                     p.alias.clone(),
                 )
             } else {
-                match parse_peer_addr(&target, DEFAULT_PORT) {
+                let fallback_port = if use_dir_engine {
+                    configured_fast_port
+                } else {
+                    DEFAULT_PORT
+                };
+                match parse_peer_addr(&target, fallback_port) {
                     Ok((ip, port)) => (ip.clone(), port, ProtocolType::Https, None, ip),
                     Err(e) => {
                         show_toast(&ov, &format!("Invalid target: {e}"));
@@ -1819,68 +1909,174 @@ fn build_ui(
                 }
             };
 
-            st.borrow_mut().sending = true;
+            if use_dir_engine && fp.is_none() {
+                show_toast(
+                    &ov,
+                    "Resumable folder engine requires a peer with a verified SHA-256 fingerprint (discover or pin peer first)",
+                );
+                return;
+            }
+
+            let cancel_token = CancellationToken::new();
+            {
+                let mut g = st.borrow_mut();
+                g.sending = true;
+                g.active_send_cancel = if use_dir_engine {
+                    Some(cancel_token.clone())
+                } else {
+                    None
+                };
+            }
             sb.set_sensitive(false);
+            csb.set_visible(use_dir_engine);
+            csb.set_sensitive(use_dir_engine);
             pb.set_fraction(0.0);
             pb.set_visible(true);
             sl.set_text("Connecting…");
             sl.set_visible(true);
 
-            let files: Vec<PathBuf> = queued.into_iter().map(|q| q.path).collect();
+            let input_paths: Vec<PathBuf> = queued.into_iter().map(|q| q.path).collect();
             let tx_prog = tx.clone();
-            rt.spawn(async move {
-                let allow_fallback = fp.is_none() && proto == ProtocolType::Https;
-                let res = send_files_v2(
-                    &id,
-                    SendOptions {
-                        ip,
-                        port,
-                        protocol: proto,
-                        http_fallback: allow_fallback,
-                        expected_fingerprint: fp,
-                        pin: None,
-                        local_port: DEFAULT_PORT,
-                        interface: pin_if,
-                    },
-                    &files,
-                    move |done, total, bps, eta| {
-                        let _ = tx_prog.send(UiEvent::SendProgress {
-                            done,
-                            total,
-                            bps,
-                            eta,
-                        });
-                    },
-                )
-                .await;
-                let msg = match res {
-                    Ok(o) => {
-                        let sent_paths = o.sent_paths;
-                        let sent_files = tokio::task::spawn_blocking(move || {
-                            sent_paths
-                                .into_iter()
-                                .map(|p| {
-                                    let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                                    (p, sz)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .await
-                        .unwrap_or_default();
-                        Ok(SendOutcomeUi {
-                            files_sent: o.files_sent,
-                            skipped_files: o.skipped_files,
-                            total_bytes: o.total_bytes,
-                            average_bps: o.average_bps,
-                            label,
-                            sent_files,
-                            protocol_used: o.protocol_used,
-                        })
-                    }
-                    Err(e) => Err(e.to_string()),
+            if use_dir_engine {
+                let dest_port = if store_tmp.resolve(&target).is_some() {
+                    configured_fast_port
+                } else {
+                    port
                 };
-                let _ = tx.send(UiEvent::SendFinished { result: msg });
-            });
+                let addr = format!("{}:{dest_port}", format_url_host(&ip));
+                let state_dir = data_dir();
+                rt.spawn(async move {
+                    let res = send_directory_resumable(
+                        &id,
+                        &addr,
+                        fp.as_deref(),
+                        &input_paths,
+                        DirTransferOptions {
+                            state_dir,
+                            interface: pin_if,
+                            cancel: cancel_token,
+                            cancel_deletes_partials: false,
+                            ..DirTransferOptions::default()
+                        },
+                        move |p| {
+                            let _ = tx_prog.send(UiEvent::SendProgress {
+                                done: p.bytes_done,
+                                total: p.bytes_total_known,
+                                bps: p.average_bps,
+                                eta: p.eta_seconds,
+                            });
+                        },
+                    )
+                    .await;
+                    let msg = match res {
+                        Ok(o) => {
+                            let sent_files = input_paths
+                                .into_iter()
+                                .map(|p| (p, o.bytes_transferred))
+                                .collect();
+                            Ok(SendOutcomeUi {
+                                files_sent: o.files_sent as usize,
+                                skipped_files: o.files_skipped as usize,
+                                directories_created: o.directories_created,
+                                total_bytes: o.bytes_transferred,
+                                average_bps: o.end_to_end_bps,
+                                label,
+                                sent_files,
+                                protocol_used: ProtocolType::Https,
+                                via_dir_engine: true,
+                            })
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = tx.send(UiEvent::SendFinished { result: msg });
+                });
+            } else {
+                rt.spawn(async move {
+                    let files: Vec<PathBuf> = match tokio::task::spawn_blocking(move || {
+                        let mut expanded = Vec::new();
+                        for p in input_paths {
+                            if p.is_dir() {
+                                for (abs, _) in collect_entries(std::slice::from_ref(&p))
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    expanded.push(abs);
+                                }
+                            } else {
+                                expanded.push(p);
+                            }
+                        }
+                        Ok::<Vec<PathBuf>, String>(expanded)
+                    })
+                    .await
+                    {
+                        Ok(Ok(f)) => f,
+                        Ok(Err(e)) => {
+                            let _ = tx.send(UiEvent::SendFinished { result: Err(e) });
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::SendFinished {
+                                result: Err(e.to_string()),
+                            });
+                            return;
+                        }
+                    };
+                    let allow_fallback = fp.is_none() && proto == ProtocolType::Https;
+                    let res = send_files_v2(
+                        &id,
+                        SendOptions {
+                            ip,
+                            port,
+                            protocol: proto,
+                            http_fallback: allow_fallback,
+                            expected_fingerprint: fp,
+                            pin: None,
+                            local_port: DEFAULT_PORT,
+                            interface: pin_if,
+                        },
+                        &files,
+                        move |done, total, bps, eta| {
+                            let _ = tx_prog.send(UiEvent::SendProgress {
+                                done,
+                                total,
+                                bps,
+                                eta,
+                            });
+                        },
+                    )
+                    .await;
+                    let msg = match res {
+                        Ok(o) => {
+                            let sent_paths = o.sent_paths;
+                            let sent_files = tokio::task::spawn_blocking(move || {
+                                sent_paths
+                                    .into_iter()
+                                    .map(|p| {
+                                        let sz =
+                                            std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                                        (p, sz)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .await
+                            .unwrap_or_default();
+                            Ok(SendOutcomeUi {
+                                files_sent: o.files_sent,
+                                skipped_files: o.skipped_files,
+                                directories_created: 0,
+                                total_bytes: o.total_bytes,
+                                average_bps: o.average_bps,
+                                label,
+                                sent_files,
+                                protocol_used: o.protocol_used,
+                                via_dir_engine: false,
+                            })
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = tx.send(UiEvent::SendFinished { result: msg });
+                });
+            }
         });
     }
 
@@ -2093,6 +2289,7 @@ fn build_ui(
     let te_pump = target_entry.clone();
     let db_pump = discover_btn.clone();
     let sb_pump = send_btn.clone();
+    let csb_pump = cancel_send_btn.clone();
     let cb_pump = clip_btn.clone();
     let pb_pump = send_progress.clone();
     let sl_pump = send_stats_label.clone();
@@ -2232,11 +2429,17 @@ fn build_ui(
                 }
                 UiEvent::SendFinished { result } => {
                     sb_pump.set_sensitive(true);
-                    st_pump.borrow_mut().sending = false;
+                    csb_pump.set_visible(false);
+                    csb_pump.set_sensitive(false);
+                    {
+                        let mut g = st_pump.borrow_mut();
+                        g.sending = false;
+                        g.active_send_cancel = None;
+                    }
                     match result {
                         Ok(out) => {
                             pb_pump.set_fraction(1.0);
-                            if out.files_sent == 0 {
+                            if out.files_sent == 0 && out.directories_created == 0 {
                                 let msg = if out.skipped_files > 0 {
                                     format!(
                                         "Skipped {} identical file(s) (0 bytes sent)",
@@ -2248,10 +2451,17 @@ fn build_ui(
                                 sl_pump.set_text(&msg);
                                 show_toast(&ov_pump, &msg);
                             } else {
-                                let proto_note = if out.protocol_used == ProtocolType::Http {
+                                let proto_note = if out.via_dir_engine {
+                                    " via mTLS dir-engine"
+                                } else if out.protocol_used == ProtocolType::Http {
                                     " via unencrypted HTTP (no TLS pinning)"
                                 } else {
                                     " via HTTPS"
+                                };
+                                let dir_note = if out.directories_created > 0 {
+                                    format!(", {} dir(s)", out.directories_created)
+                                } else {
+                                    String::new()
                                 };
                                 let skip_note = if out.skipped_files > 0 {
                                     format!(" ({} skipped identical)", out.skipped_files)
@@ -2259,7 +2469,7 @@ fn build_ui(
                                     String::new()
                                 };
                                 let msg = format!(
-                                    "Sent {} file(s) ({}) to {}{proto_note} at {}{skip_note}",
+                                    "Sent {} file(s) ({}{dir_note}) to {}{proto_note} at {}{skip_note}",
                                     out.files_sent,
                                     format_bytes_mb(out.total_bytes),
                                     out.label,
@@ -2584,6 +2794,9 @@ fn build_ui(
         let action = {
             let mut g = st_close.borrow_mut();
             g.closing = true;
+            if let Some(cancel) = g.active_send_cancel.take() {
+                cancel.cancel();
+            }
             match g.listener_state {
                 ListenerState::Stopped => None,
                 ListenerState::Starting => Some((None, g.ui_tx.clone())),

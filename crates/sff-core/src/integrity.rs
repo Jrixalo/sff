@@ -365,6 +365,73 @@ pub async fn finalize_part(part: &Path, final_dest: &Path) -> io::Result<()> {
     tokio::fs::rename(part, final_dest).await
 }
 
+/// Query available unprivileged disk space (in bytes) on the filesystem containing `path`
+/// (walking up to the nearest existing ancestor if `path` does not exist yet).
+pub fn available_space_bytes(path: &Path) -> io::Result<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            probe = PathBuf::from(".");
+            break;
+        }
+        probe = parent.to_path_buf();
+    }
+    if !probe.exists() {
+        probe = PathBuf::from(".");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(probe.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize as u128
+        } else {
+            stat.f_bsize as u128
+        };
+        let avail_blocks = stat.f_bavail as u128;
+        let avail_bytes = avail_blocks.saturating_mul(block_size);
+        Ok(avail_bytes.min(u128::from(u64::MAX)) as u64)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = probe;
+        Ok(u64::MAX)
+    }
+}
+
+/// Preflight check ensuring `required_bytes + reserve_bytes` fits within available space.
+/// Uses `override_available` when provided (for deterministic tests), otherwise queries the OS.
+pub fn check_free_space(
+    dest_root: &Path,
+    required_bytes: u64,
+    reserve_bytes: u64,
+    override_available: Option<u64>,
+) -> std::result::Result<u64, &'static str> {
+    let Some(needed) = required_bytes.checked_add(reserve_bytes) else {
+        return Err("insufficient_space");
+    };
+    let avail = match override_available {
+        Some(v) => v,
+        None => available_space_bytes(dest_root).map_err(|_| "insufficient_space")?,
+    };
+    if avail < needed {
+        return Err("insufficient_space");
+    }
+    Ok(avail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

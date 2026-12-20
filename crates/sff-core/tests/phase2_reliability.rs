@@ -343,6 +343,7 @@ async fn issue_16_fast_mode_zero_byte_skip_identical_limits_rate_limit_and_expir
         max_text_bytes: 64,
         max_pin_failures: 2,
         pin_lockout_window: Duration::from_secs(30),
+        ..SidecarLimits::default()
     };
 
     let (fast_tx, mut fast_rx) = mpsc::channel(16);

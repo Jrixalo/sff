@@ -1,5 +1,6 @@
 use crate::identity::DEFAULT_PORT;
 use crate::integrity::{ConflictPolicy, write_atomic_bytes_sync};
+use crate::sidecar_tls::DEFAULT_MAX_FILE_BYTES;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,10 @@ fn default_true() -> bool {
 
 fn default_port() -> u16 {
     DEFAULT_PORT
+}
+
+fn default_max_file_bytes() -> u64 {
+    DEFAULT_MAX_FILE_BYTES
 }
 
 /// Current `settings.json` schema version.
@@ -38,6 +43,8 @@ pub struct Settings {
     pub resume_port: Option<u16>,
     #[serde(default)]
     pub fast_port: Option<u16>,
+    #[serde(default = "default_max_file_bytes")]
+    pub max_file_bytes: u64,
     #[serde(default)]
     pub pinned_interface: Option<String>,
     #[serde(default = "default_true")]
@@ -65,6 +72,7 @@ impl Default for Settings {
             port: DEFAULT_PORT,
             resume_port: None,
             fast_port: None,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             pinned_interface: None,
             desktop_notifications: true,
             auto_check_updates: true,

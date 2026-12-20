@@ -26,6 +26,21 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
+/// One tebibyte in bytes (1,099,511,627,776 bytes).
+pub const ONE_TIB: u64 = 1024 * 1024 * 1024 * 1024;
+/// Default individual-file limit (1 TiB), configurable higher or lower via [`SidecarLimits`].
+pub const DEFAULT_MAX_FILE_BYTES: u64 = ONE_TIB;
+/// Default aggregate transfer byte cap (4 TiB), configurable via [`SidecarLimits`].
+pub const DEFAULT_MAX_TRANSFER_BYTES: u64 = 4 * ONE_TIB;
+/// Default maximum entries per streamed directory manifest segment (segments automatically beyond 10,000).
+pub const DEFAULT_MANIFEST_SEGMENT_ENTRIES: usize = 10_000;
+/// Default maximum total entries accepted across all segments of a single directory transfer.
+pub const DEFAULT_MAX_TOTAL_TRANSFER_ENTRIES: u64 = 1_000_000;
+/// Default expiration TTL for persistent directory transfer checkpoints (7 days).
+pub const DEFAULT_CHECKPOINT_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// Default destination free-space safety reserve (64 MiB).
+pub const DEFAULT_MIN_FREE_SPACE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Resource limits, timeouts, and brute-force protection for experimental SFF sidecars.
 #[derive(Debug, Clone)]
 pub struct SidecarLimits {
@@ -35,7 +50,14 @@ pub struct SidecarLimits {
     pub max_concurrent_connections: usize,
     pub session_ttl: Duration,
     pub max_file_bytes: u64,
+    pub max_transfer_bytes: u64,
     pub max_batch_files: usize,
+    pub max_manifest_segment_entries: usize,
+    pub max_total_transfer_entries: u64,
+    pub transfer_checkpoint_ttl: Duration,
+    pub min_free_space_reserve_bytes: u64,
+    /// Optional test override for destination available free space (bytes). `None` queries the OS filesystem.
+    pub free_space_override_bytes: Option<u64>,
     pub max_text_bytes: usize,
     pub max_pin_failures: u32,
     pub pin_lockout_window: Duration,
@@ -49,8 +71,14 @@ impl Default for SidecarLimits {
             body_idle_timeout: Duration::from_secs(60),
             max_concurrent_connections: 64,
             session_ttl: Duration::from_secs(15 * 60),
-            max_file_bytes: 100 * 1024 * 1024 * 1024, // 100 GiB
-            max_batch_files: 10_000,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
+            max_batch_files: DEFAULT_MANIFEST_SEGMENT_ENTRIES,
+            max_manifest_segment_entries: DEFAULT_MANIFEST_SEGMENT_ENTRIES,
+            max_total_transfer_entries: DEFAULT_MAX_TOTAL_TRANSFER_ENTRIES,
+            transfer_checkpoint_ttl: Duration::from_secs(DEFAULT_CHECKPOINT_TTL_SECS),
+            min_free_space_reserve_bytes: DEFAULT_MIN_FREE_SPACE_RESERVE_BYTES,
+            free_space_override_bytes: None,
             max_text_bytes: 1024 * 1024, // 1 MiB
             max_pin_failures: 5,
             pin_lockout_window: Duration::from_secs(60),
@@ -349,8 +377,44 @@ pub fn describe_sidecar_rejection(code: &str) -> String {
             format!("receiver rejected transfer ({code}): destination file is already being written by another transfer")
         }
         "file_too_large" => format!("receiver rejected transfer ({code}): file exceeds receiver size limit"),
+        "transfer_too_large" => {
+            format!("receiver rejected transfer ({code}): aggregate transfer exceeds receiver size limit")
+        }
         "batch_too_large" => format!("receiver rejected transfer ({code}): batch exceeds receiver file count limit"),
+        "too_many_entries" => {
+            format!("receiver rejected transfer ({code}): manifest exceeds receiver entry count limit")
+        }
         "text_too_large" => format!("receiver rejected transfer ({code}): text exceeds receiver payload limit"),
+        "insufficient_space" => {
+            format!("receiver rejected transfer ({code}): insufficient free disk space on destination")
+        }
+        "symlink_escape" => {
+            format!("receiver rejected transfer ({code}): destination contains a symlink outside allowed root")
+        }
+        "path_traversal" => {
+            format!("receiver rejected transfer ({code}): unsafe relative path rejected")
+        }
+        "path_conflict" => {
+            format!("receiver rejected transfer ({code}): destination path conflicts with existing file or directory")
+        }
+        "manifest_invalid" | "segment_out_of_order" | "invalid_transfer_id" | "invalid_blake3" => {
+            format!("receiver rejected transfer ({code}): malformed transfer manifest or metadata")
+        }
+        "transfer_cancelled" => {
+            format!("receiver rejected transfer ({code}): transfer was cancelled and cannot be resumed")
+        }
+        "transfer_expired" => {
+            format!("receiver rejected transfer ({code}): transfer checkpoint has expired")
+        }
+        "transfer_completed" => {
+            format!("receiver rejected transfer ({code}): transfer is already completed")
+        }
+        "transfer_not_found" => {
+            format!("receiver rejected transfer ({code}): unknown transfer_id")
+        }
+        "checkpoint_corrupt" => {
+            format!("receiver rejected transfer ({code}): stored transfer checkpoint is unreadable or corrupt")
+        }
         "sha256_mismatch" | "blake3_mismatch" => {
             format!("receiver rejected completed file ({code}): integrity checksum mismatch")
         }

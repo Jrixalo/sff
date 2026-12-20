@@ -2940,6 +2940,7 @@ dependencies = [
  "dirs",
  "flate2",
  "if-addrs",
+ "libc",
  "localsend",
  "reqwest",
  "rustls",

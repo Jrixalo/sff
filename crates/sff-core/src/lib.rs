@@ -8,6 +8,7 @@ pub use localsend;
 
 pub mod bug_report;
 pub mod device_cert;
+pub mod dir_transfer;
 pub mod env_detect;
 pub mod fast_mode;
 pub mod history;
