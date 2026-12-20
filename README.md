@@ -5,7 +5,7 @@
 <p align="center">
   <img src="assets/badge-protocol.svg" alt="Protocol v2.2" height="28">&nbsp;
   <img src="assets/badge-stack.svg" alt="Rust + GTK4" height="28">&nbsp;
-  <img src="assets/badge-tests.svg" alt="12/12 Tests Passing" height="28">&nbsp;
+  <img src="assets/badge-tests.svg" alt="18/18 Tests Passing" height="28">&nbsp;
   <img src="assets/badge-license.svg" alt="Apache-2.0 License" height="28">
 </p>
 
@@ -23,12 +23,12 @@
 ## Transfer Pipeline
 
 <p align="center">
-  <img src="assets/architecture.svg" alt="SFF Protocol v2.2 transfer pipeline: Discover, Authenticate, Stage and Verify, Atomic Commit" width="100%">
+  <img src="assets/architecture.svg" alt="SFF Protocol v2.2 transfer pipeline: Discover, Trust and Pin, Stage and Verify, Atomic Commit" width="100%">
 </p>
 
 ---
 
-## Milestone 1 — Implemented
+## Implemented (Milestones 1–3)
 
 <table>
   <tr>
@@ -38,28 +38,28 @@
   </tr>
   <tr>
     <td width="40" align="center" valign="top"><img src="assets/icons/peers.svg" alt="" width="24" height="24"></td>
-    <td><strong>Persistent peer store &amp; manual addressing</strong><br>
-    Saves remembered and pinned peers in <code>~/.local/share/sff/peers.json</code> with <code>pin</code>, <code>unpin</code>, and <code>upsert</code>. Resolves by case-insensitive alias, fingerprint prefix (&ge;8 chars), or IP. Parses IPv4 (<code>192.168.0.5[:port]</code>), IPv6 (<code>[::1]:port</code>, <code>::1</code>), and scoped IPv6 (<code>[fe80::1%wlp194s0]:port</code>). (<code>crates/sff-core/src/peers.rs</code>)</td>
+    <td><strong>Peer store, trust rules &amp; per-device save folders</strong><br>
+    Persists remembered, pinned, and trusted peers in <code>~/.local/share/sff/peers.json</code>. Supports <code>pin</code>, <code>unpin</code>, <code>trust</code> (mTLS-verified fingerprint required), <code>untrust</code>, per-device <code>save_dir</code>, and IPv4 / IPv6 / scoped IPv6 addressing. (<code>crates/sff-core/src/peers.rs</code>)</td>
   </tr>
   <tr>
     <td width="40" align="center" valign="top"><img src="assets/icons/protocol.svg" alt="" width="24" height="24"></td>
     <td><strong>Protocol v2.2 dual-stack engine</strong><br>
-    Binds both IPv4 (<code>0.0.0.0</code>) and IPv6 (<code>[::]</code>) with UDP multicast on <code>224.0.0.167</code> and <code>ff12::fd3a:e420</code>. Supports interface pinning (<code>--interface</code>) and filters out container/VM bridges (<code>docker</code>, <code>podman</code>, <code>br-</code>, <code>veth</code>, <code>virbr</code>, <code>cni-</code>, <code>flannel</code>, <code>kube</code>, <code>tun</code>, <code>tap</code>) by default. Falls back from HTTPS to plain HTTP when HTTPS is unreachable unless <code>--no-http-fallback</code> is set. (<code>crates/sff-core/src/protocol.rs</code>)</td>
+    Binds IPv4 (<code>0.0.0.0</code>) and IPv6 (<code>[::]</code>) with UDP multicast on <code>224.0.0.167</code> and <code>ff12::fd3a:e420</code>, interface pinning (<code>--interface</code>), default virtual-bridge filtering, and automatic HTTPS-to-HTTP fallback. Browser reverse-transfer sharing serves <code>GET /</code> plus <code>prepare-download</code> / <code>download</code>. (<code>crates/sff-core/src/protocol.rs</code>)</td>
   </tr>
   <tr>
     <td width="40" align="center" valign="top"><img src="assets/icons/verify.svg" alt="" width="24" height="24"></td>
-    <td><strong>Safe staging, verification &amp; atomic commit</strong><br>
-    Incoming files stream to <code>*.sff.part</code> temp paths, verify sender-provided SHA-256 checksums via <code>packages/core</code>, compute a streaming <code>BLAKE3</code> digest, and atomically rename into <code>save_dir</code>. Failed or aborted uploads unlink their <code>.sff.part</code> file automatically. Shutdown drops the server handle before awaiting the event loop so <code>stop()</code> never hangs. (<code>integrity.rs</code>, <code>protocol.rs</code>)</td>
+    <td><strong>Resumable staging, ConflictPolicy &amp; verification</strong><br>
+    Tracks interrupted <code>*.sff.part</code> transfers in <code>~/.local/share/sff/resume.json</code> with offset-based TCP resume (<code>--resume-port</code>, default constant <code>53318</code>), preserving partial files on drops and discarding on checksum mismatch. Full <code>ConflictPolicy</code> (<code>SkipIdentical</code> at <code>prepare-upload</code>, <code>AutoRename</code>, <code>Overwrite</code>), SHA-256 verification, streaming <code>BLAKE3</code> hashing, and atomic rename. (<code>resume.rs</code>, <code>integrity.rs</code>)</td>
   </tr>
   <tr>
     <td width="40" align="center" valign="top"><img src="assets/icons/share.svg" alt="" width="24" height="24"></td>
-    <td><strong>Browser reverse-transfer sharing</strong><br>
-    Serves an HTML download page plus Protocol v2.2 <code>prepare-download</code> and <code>download</code> endpoints (<code>WebMode::Download</code>) so devices without SFF installed can pull files straight from a browser or <code>curl</code>.</td>
+    <td><strong>Live GTK4 / libadwaita GUI (<code>sff-gui</code>)</strong><br>
+    Warm frosted-glass theme with zero compositor-specific blur hacks (GNOME, KDE, Hyprland, Sway, X11). <strong>Send</strong> (drag-and-drop, file picker, multicast discovery, live MB/s + ETA bar), <strong>Receive</strong> (listener toggle, save folder, conflict policy, auto-accept/HTTP switches), <strong>History</strong> (searchable <code>history.json</code> + open folder), and <strong>Network</strong> (identity copy, interface pin, firewall check + copyable fix), plus toasts and desktop notifications.</td>
   </tr>
   <tr>
     <td width="40" align="center" valign="top"><img src="assets/icons/diag.svg" alt="" width="24" height="24"></td>
-    <td><strong>Diagnostics, live stats &amp; GTK4/libadwaita shell</strong><br>
-    Non-root firewall detection (<code>firewalld</code>, <code>ufw</code>, <code>nftables</code>) with exact fix commands, rolling throughput/ETA calculation (<code>stats.rs</code>), and a native Wayland + X11 <code>sff-gui</code> shell with <code>Send</code>, <code>Receive</code>, <code>History</code>, and live <code>Network</code> diagnostics views.</td>
+    <td><strong>Diagnostics &amp; honest telemetry</strong><br>
+    Non-root firewall checks (<code>firewalld</code>, <code>ufw</code>, <code>nftables</code>) with exact fix commands, plus rolling decimal <code>MB/s</code>, average speed, ETA, and active-interface readouts across CLI and GUI. (<code>net_diag.rs</code>, <code>stats.rs</code>, <code>history.rs</code>)</td>
   </tr>
 </table>
 
@@ -71,14 +71,18 @@
 | :--- | :--- |
 | `sff diag [--json]` | Show active LAN interfaces, filtered virtual bridges, firewall status, device alias, and SHA-256 fingerprint (`--json` outputs structured diagnostics). |
 | `sff id [--regenerate]` | Display the app ID, alias, device model, SHA-256 fingerprint, and identity directory. `--regenerate` creates a new RSA-2048 self-signed certificate. |
-| `sff hash <file>` | Compute and print the streaming `BLAKE3` digest and byte length of `<file>`. |
-| `sff peers list` | List remembered and pinned peers with address, protocol, and fingerprint prefix. |
+| `sff hash <file>` | Compute and print the streaming `BLAKE3` digest and byte size of `<file>`. |
+| `sff peers list` | List remembered, pinned, and trusted peers (`PIN`, `TRUST`, `AUTO`, `dir:...`). |
 | `sff peers pin <target> [--alias <name>] [--port <53317>] [--fingerprint <fp>] [--http]` | Pin an existing peer or add a manual IP[:port] entry (defaults to HTTPS and port `53317`). |
-| `sff peers unpin <target>` | Remove the pin flag from a peer matching alias, IP, or fingerprint prefix. |
+| `sff peers unpin <target>` | Remove the pin flag from a peer. |
+| `sff peers trust <target> [--auto-accept] [--save-dir <dir>]` | Trust a verified peer (requires SHA-256 fingerprint), optionally enabling auto-accept and a per-device save folder. |
+| `sff peers untrust <target>` | Revoke trust and auto-accept for a peer. |
 | `sff peers discover [--port <53317>] [--interface <name>] [--timeout <3>] [--http] [--no-http-fallback]` | Run UDP multicast discovery (`224.0.0.167` / `ff12::fd3a:e420`), probe responders, and save them to `peers.json`. |
-| `sff serve [--port <53317>] [--interface <name>] [--save-dir <dir>] [--pin <pin>] [--http] [--no-multicast] [--yes \| -y]` | Run the dual-stack Protocol v2.2 receive daemon (`save-dir` defaults to `~/Downloads`; `--yes` auto-accepts incoming transfers for headless/`systemd --user` use). |
-| `sff share <paths...> [--port <53317>] [--interface <name>] [--pin <pin>] [--http]` | Share files over the Protocol v2.2 browser reverse-transfer download URL (`--http` avoids browser self-signed cert warnings on trusted LANs). |
-| `sff send <target> <paths...> [--port <53317>] [--pin <pin>] [--fingerprint <fp>] [--http] [--no-http-fallback]` | Send files to a peer by alias, pinned name, fingerprint prefix, IPv4, or `[IPv6]:port` with live speed and ETA output. |
+| `sff resume list` | List paused/resumable `*.sff.part` transfers with saved offset progress. |
+| `sff resume clean [--delete-files]` | Prune stale resume entries (or delete partial files too with `--delete-files`). |
+| `sff serve [--port <53317>] [--interface <name>] [--save-dir <dir>] [--conflict <auto-rename\|skip-identical\|overwrite>] [--pin <pin>] [--http] [--no-multicast] [--yes \| -y] [--resume-port <port>]` | Run the dual-stack Protocol v2.2 receive daemon (`--yes` auto-accepts all; trusted peers with `auto-accept` are always accepted over mTLS). |
+| `sff share <paths...> [--port <53317>] [--interface <name>] [--pin <pin>] [--http]` | Share files over the Protocol v2.2 browser reverse-transfer download URL (`--http` avoids self-signed browser warnings on trusted LANs). |
+| `sff send <target> <paths...> [--port <53317>] [--interface <name>] [--pin <pin>] [--fingerprint <fp>] [--http] [--no-http-fallback] [--resume-port <port>]` | Send files with live `MB/s` and ETA output; pass `--resume-port` to use offset-based resumable transfers. |
 
 ---
 
@@ -91,8 +95,8 @@ cargo test -p sff-core -p sff-cli -p sff-gui
 # Show identity and network/firewall diagnostics
 cargo run -p sff-cli -- diag
 
-# Start receiving on a pinned interface (auto-accept)
-cargo run -p sff-cli -- serve --interface wlp194s0 --yes
+# Start receiving with duplicate skipping + resumable sidecar
+cargo run -p sff-cli -- serve --interface wlp194s0 --conflict skip-identical --resume-port 53318 --yes
 
 # Share a file for browser or curl download
 cargo run -p sff-cli -- share ./file.txt --http
@@ -107,15 +111,11 @@ cargo run -p sff-gui
 
 ## Verification Status
 
-- **Automated tests (`12/12` passed):** `9/9` `sff-core` unit tests plus `3/3` integration tests in `crates/sff-core/tests/protocol_v2.rs`:
-  - HTTPS mTLS transfer with SHA-256 fingerprint pinning against upstream `localsend` core
-  - Dual-stack IPv6 (`[::1]`) receive server with automatic HTTP fallback
-  - Browser reverse-transfer download URL (`GET /`, `prepare-download`, and `download`)
-- **Live CLI checks (Fedora 45, ROG Flow Z13, `wlp194s0`):**
-  - `sff id` and `sff diag` verified (`firewalld` TCP/UDP `53317` detected open).
-  - `sff serve` (dual-stack TLS + multicast on `224.0.0.167` / `ff12::fd3a:e420`) paired with `sff send` matched byte-for-byte via `BLAKE3`.
-  - `sff share --http` verified with `curl` (`GET /` HTTP `200`, exact `BLAKE3` match).
-  - `sff peers pin`, `list`, and `unpin` verified.
+- **Automated tests (`18/18` passed):**
+  - `12/12` `sff-core` unit tests (`device_cert`, `history`, `integrity` + all 3 `ConflictPolicy` modes, `net_diag`, `peers` trust/auto-accept/save dir, `protocol`, `stats` decimal `MB/s` & ETA)
+  - `3/3` Protocol v2.2 integration tests (`crates/sff-core/tests/protocol_v2.rs`): mTLS HTTPS pinning against upstream `localsend` core, dual-stack IPv6 + HTTP fallback, and browser reverse-transfer download API
+  - `3/3` M2 engine integration tests (`crates/sff-core/tests/m2_engine.rs`): simulated Wi-Fi drop + resume from exact saved `1 MiB` offset, `SkipIdentical` zero-byte retransfer over Protocol v2.2, and trusted mTLS auto-accept into custom `save_dir` while untrusted senders are declined
+- **Live checks (Fedora 45, ROG Flow Z13, `wlp194s0`):** `sff id`, `sff diag`, dual-stack `sff serve` + `sff send` (exact `BLAKE3` match), `sff share --http` with `curl`, `sff peers pin/list/unpin`, `sff resume list`, and zero-warning Wayland launch of `sff-gui`.
 - **Interoperability note:** Upstream interoperability has been verified against **`localsend` core's HTTP/TLS server** in-process and live CLI transfers on the same host — not yet against a separate physical LocalSend device (e.g., phone or second computer) on the LAN.
 
 ---
@@ -126,9 +126,9 @@ cargo run -p sff-gui
 | :--- | :--- | :--- |
 | **M0** | Clean Rust + GTK4/libadwaita workspace, build tuning, diagnostics & GUI shell | Complete |
 | **M1** | Protocol v2.2 end-to-end: TLS pinning, peer store, multicast, `serve`/`share`/`send` | Complete |
-| **M2** | Resumable transfers on Wi-Fi drops, full `ConflictPolicy` wiring, trusted auto-accept & per-device folders | Next |
-| **M3** | Live `Send`/`Receive`/`History`/`Network` UI in `sff-gui`, tray icon, XDG portals, dark-glass theme | Planned |
-| **M4** | Optional `sff-v1` fast mode, clipboard sync, `systemd --user` setup, Nautilus/Dolphin action | Planned |
+| **M2** | Resumable offsets (`resume.json` + `--resume-port`), full `ConflictPolicy`, trusted auto-accept & per-device folders, `MB/s` + ETA | Complete |
+| **M3** | Live `sff-gui` (`Send`/`Receive`/`History`/`Network`), warm frosted-glass theme, toasts & notifications *(optional tray icon follow-up)* | Complete |
+| **M4** | Optional `sff-v1` fast mode, clipboard sync, `systemd --user` setup, Nautilus/Dolphin action | Next |
 | **M5** | GitHub Actions CI, Flatpak, static `sff` CLI (`x86_64` + `aarch64`), Fedora RPM & AppImage | Planned |
 
 ---
