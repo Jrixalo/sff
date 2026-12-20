@@ -9,22 +9,25 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use sff_core::device_cert::DeviceIdentity;
 use sff_core::env_detect::detect_install_kind;
-use sff_core::fast_mode::{DEFAULT_FAST_PORT, send_text_fast};
+use sff_core::fast_mode::{DEFAULT_FAST_PORT, collect_entries, send_text_fast};
 use sff_core::history::{HistoryEntry, HistoryStore, TransferDirection};
-use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, cache_dir, config_dir, data_dir};
+use sff_core::identity::{
+    APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, cache_dir, config_dir, data_dir,
+};
 use sff_core::integrity::ConflictPolicy;
 use sff_core::localsend::model::discovery::ProtocolType;
 use sff_core::logging::{LogHandle, SffLogLayer, default_log_dir};
-use sff_core::net_diag::{FirewallStatus, collect_diagnostics};
+use sff_core::net_diag::{DiagnosticsReport, FirewallStatus, collect_diagnostics};
 use sff_core::peers::{PeerRecord, PeerStore, now_unix, parse_peer_addr};
 use sff_core::protocol::{
     IncomingTransferPrompt, ReceiveServerOptions, RunningReceiveServer, SendOptions,
-    discover_peers_v2, send_files_v2, start_receive_server_with_approval,
+    discover_peers_v2, format_url_host, send_files_v2, start_receive_server_with_approval,
 };
 use sff_core::settings::Settings;
 use sff_core::stats::{format_bytes_mb, format_eta, format_speed_mbps};
 use sff_core::updater::{ReleaseInfo, UpdateStatus, check_for_update, upgrade_guidance};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
@@ -35,17 +38,47 @@ use tracing_subscriber::prelude::*;
 const THEME_CSS: &str = include_str!("style.css");
 const APP_MARK_SVG: &[u8] = include_bytes!("../../../assets/sff-mark.svg");
 
-type SendOutcome = (
-    usize,
-    u64,
-    f64,
-    String,
-    Vec<PathBuf>,
-    Option<String>,
-    ProtocolType,
-);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerState {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedFile {
+    path: PathBuf,
+    size: Option<u64>,
+}
+
+struct SendOutcomeUi {
+    files_sent: usize,
+    skipped_files: usize,
+    total_bytes: u64,
+    average_bps: f64,
+    label: String,
+    sent_files: Vec<(PathBuf, u64)>,
+    protocol_used: ProtocolType,
+}
 
 enum UiEvent {
+    BootstrapReady {
+        identity: Result<Arc<DeviceIdentity>, String>,
+        peers: Vec<PeerRecord>,
+        peers_error: Option<String>,
+        history: HistoryStore,
+        history_error: Option<String>,
+    },
+    DiagnosticsReady {
+        report: DiagnosticsReport,
+        notify: bool,
+    },
+    FilesQueued {
+        files: Vec<QueuedFile>,
+        skipped_non_local: usize,
+        source_label: &'static str,
+    },
     PeersDiscovered {
         peers: Vec<PeerRecord>,
         error: Option<String>,
@@ -57,7 +90,7 @@ enum UiEvent {
         eta: Option<f64>,
     },
     SendFinished {
-        result: Result<SendOutcome, String>,
+        result: Result<SendOutcomeUi, String>,
     },
     ClipboardFinished {
         result: Result<String, String>,
@@ -71,31 +104,150 @@ enum UiEvent {
     },
     IncomingTransfer(IncomingTransferPrompt),
     FileReceived {
+        sender_alias: String,
         file_name: String,
         path: PathBuf,
         bytes: u64,
+        average_bps: f64,
         blake3_hex: String,
     },
     UpdateCheckFinished {
         manual: bool,
         result: Result<UpdateStatus, String>,
     },
+    Toast {
+        message: String,
+    },
+    ShutdownComplete,
 }
 
 struct SharedState {
     rt: Arc<tokio::runtime::Runtime>,
     identity: Option<Arc<DeviceIdentity>>,
-    data_dir: Option<PathBuf>,
+    peer_store: Arc<TokioMutex<PeerStore>>,
     peers: Vec<PeerRecord>,
     history: HistoryStore,
-    selected_files: Vec<PathBuf>,
+    selected_files: Vec<QueuedFile>,
     pinned_interface: Option<String>,
     save_dir: PathBuf,
     conflict_policy: ConflictPolicy,
-    server: Option<Arc<TokioMutex<Option<RunningReceiveServer>>>>,
+    server: Arc<TokioMutex<Option<RunningReceiveServer>>>,
     ui_tx: mpsc::Sender<UiEvent>,
     sending: bool,
-    listening: bool,
+    clipboard_sending: bool,
+    listener_state: ListenerState,
+    closing: bool,
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Resolve a clipboard destination target into `(host, port, label, expected_fingerprint)`.
+/// Preserves explicit ports (including IPv6 / scoped IPv6) and inherits known fingerprints
+/// when the host IP matches a stored peer.
+fn resolve_clipboard_target(
+    target: &str,
+    peers: &[PeerRecord],
+) -> Result<(String, u16, String, Option<String>), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Enter or select a target peer first".to_string());
+    }
+    let mut store_tmp = PeerStore::default();
+    store_tmp.peers = peers.to_vec();
+    if let Some(p) = store_tmp.resolve(trimmed) {
+        return Ok((
+            p.ip.clone(),
+            DEFAULT_FAST_PORT,
+            p.alias.clone(),
+            p.fingerprint.clone(),
+        ));
+    }
+    let (ip, port) = parse_peer_addr(trimmed, DEFAULT_FAST_PORT).map_err(|e| e.to_string())?;
+    if let Some(p) = store_tmp.resolve(&ip) {
+        return Ok((ip, port, p.alias.clone(), p.fingerprint.clone()));
+    }
+    Ok((ip.clone(), port, ip, None))
+}
+
+fn open_external_reaped(rt: &tokio::runtime::Runtime, arg: impl Into<OsString>) {
+    let arg = arg.into();
+    rt.spawn_blocking(move || {
+        let _ = std::process::Command::new("xdg-open").arg(arg).status();
+    });
+}
+
+fn persist_settings_async(
+    rt: &Arc<tokio::runtime::Runtime>,
+    settings: Settings,
+    ui_tx: mpsc::Sender<UiEvent>,
+) {
+    let Some(cfg) = config_dir() else {
+        let _ = ui_tx.send(UiEvent::Toast {
+            message: "Could not resolve config directory to save settings".to_string(),
+        });
+        return;
+    };
+    rt.spawn_blocking(move || {
+        if let Err(err) = settings.save(&cfg) {
+            let _ = ui_tx.send(UiEvent::Toast {
+                message: format!("Failed to save settings: {err}"),
+            });
+        }
+    });
+}
+
+fn persist_history_async(
+    rt: &Arc<tokio::runtime::Runtime>,
+    history: &HistoryStore,
+    ui_tx: mpsc::Sender<UiEvent>,
+) {
+    match history.snapshot_for_save() {
+        Ok(snap) => {
+            rt.spawn(async move {
+                if let Err(err) = HistoryStore::persist_snapshot(snap).await {
+                    let _ = ui_tx.send(UiEvent::Toast {
+                        message: format!("Failed to save transfer history: {err}"),
+                    });
+                }
+            });
+        }
+        Err(err) => {
+            let _ = ui_tx.send(UiEvent::Toast {
+                message: format!("Failed to serialize transfer history: {err}"),
+            });
+        }
+    }
+}
+
+fn expand_paths_to_queued_files(paths: Vec<PathBuf>) -> (Vec<QueuedFile>, usize) {
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    for path in paths {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                out.push(QueuedFile {
+                    path,
+                    size: Some(meta.len()),
+                });
+            }
+            Ok(meta) if meta.is_dir() => match collect_entries(std::slice::from_ref(&path)) {
+                Ok(entries) => {
+                    for (abs, _) in entries {
+                        let sz = std::fs::metadata(&abs).ok().map(|m| m.len());
+                        out.push(QueuedFile {
+                            path: abs,
+                            size: sz,
+                        });
+                    }
+                }
+                Err(_) => skipped += 1,
+            },
+            _ => skipped += 1,
+        }
+    }
+    (out, skipped)
 }
 
 fn install_theme() {
@@ -144,6 +296,7 @@ fn copy_to_clipboard(text: &str) {
 
 fn show_toast(overlay: &adw::ToastOverlay, message: &str) {
     let toast = adw::Toast::new(message);
+    toast.set_use_markup(false);
     toast.set_timeout(3);
     overlay.add_toast(toast);
 }
@@ -171,6 +324,7 @@ fn rebuild_peer_rows(
         let row = adw::ActionRow::builder()
             .title("No peers discovered yet")
             .subtitle("Click Discover or enter an IP address above")
+            .use_markup(false)
             .build();
         list.append(&row);
         return;
@@ -187,20 +341,25 @@ fn rebuild_peer_rows(
         if peer.pinned {
             tags.push("pinned");
         }
-        let subtitle = format!(
-            "{}:{} · {}",
-            peer.ip,
-            peer.port,
-            peer.protocol.as_str()
-        );
+        let subtitle = format!("{}:{} · {}", peer.ip, peer.port, peer.protocol.as_str());
         let row = adw::ActionRow::builder()
             .title(&peer.alias)
             .subtitle(&subtitle)
+            .use_markup(false)
             .activatable(true)
             .build();
         if !tags.is_empty() {
             row.add_suffix(&make_pill(&tags.join(" "), peer.trusted));
         }
+
+        let alias_row = peer.alias.clone();
+        let entry_row = target_entry.clone();
+        let overlay_row = toast_overlay.clone();
+        row.connect_activated(move |_| {
+            entry_row.set_text(&alias_row);
+            show_toast(&overlay_row, &format!("Target set to {alias_row}"));
+        });
+
         let select_btn = gtk4::Button::with_label("Use");
         select_btn.add_css_class("sff-soft-btn");
         select_btn.set_valign(gtk4::Align::Center);
@@ -216,35 +375,49 @@ fn rebuild_peer_rows(
     }
 }
 
-fn rebuild_selected_files(list: &gtk4::ListBox, files: &[PathBuf]) {
+fn rebuild_selected_files(list: &gtk4::ListBox, files: &[QueuedFile]) {
     clear_listbox(list);
     if files.is_empty() {
         let row = adw::ActionRow::builder()
             .title("No files selected")
-            .subtitle("Drop files onto the zone above or click Choose Files")
+            .subtitle("Drop files or folders onto the zone above or click Choose Files")
+            .use_markup(false)
             .build();
         list.append(&row);
         return;
     }
 
-    for path in files {
-        let name = path
+    for item in files {
+        let name = item
+            .path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        let size = std::fs::metadata(path)
-            .map(|m| format_bytes_mb(m.len()))
-            .unwrap_or_else(|_| "unknown".to_string());
+            .unwrap_or_else(|| item.path.display().to_string());
+        let size = item
+            .size
+            .map(format_bytes_mb)
+            .unwrap_or_else(|| "unknown".to_string());
         let row = adw::ActionRow::builder()
             .title(&name)
-            .subtitle(path.parent().map(|p| p.display().to_string()).unwrap_or_default())
+            .subtitle(
+                item.path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            )
+            .use_markup(false)
             .build();
         row.add_suffix(&make_pill(&size, false));
         list.append(&row);
     }
 }
 
-fn rebuild_history_rows(list: &gtk4::ListBox, store: &HistoryStore, query: &str) {
+fn rebuild_history_rows(
+    list: &gtk4::ListBox,
+    store: &HistoryStore,
+    query: &str,
+    rt: &Arc<tokio::runtime::Runtime>,
+) {
     clear_listbox(list);
     let matches = store.search(query);
     if matches.is_empty() {
@@ -256,6 +429,7 @@ fn rebuild_history_rows(list: &gtk4::ListBox, store: &HistoryStore, query: &str)
         let row = adw::ActionRow::builder()
             .title(msg)
             .subtitle("Completed sends and receives appear here automatically")
+            .use_markup(false)
             .build();
         list.append(&row);
         return;
@@ -266,7 +440,7 @@ fn rebuild_history_rows(list: &gtk4::ListBox, store: &HistoryStore, query: &str)
         let short_hash = entry
             .blake3_hex
             .as_deref()
-            .map(|h| format!(" · blake3:{}", &h[..h.len().min(10)]))
+            .map(|h| format!(" · blake3:{}", truncate_chars(h, 10)))
             .unwrap_or_default();
         let subtitle = format!(
             "{} · {} · {}{short_hash}",
@@ -277,6 +451,7 @@ fn rebuild_history_rows(list: &gtk4::ListBox, store: &HistoryStore, query: &str)
         let row = adw::ActionRow::builder()
             .title(&entry.file_name)
             .subtitle(&subtitle)
+            .use_markup(false)
             .build();
         row.add_suffix(&make_pill(if is_recv { "in" } else { "out" }, is_recv));
 
@@ -286,8 +461,9 @@ fn rebuild_history_rows(list: &gtk4::ListBox, store: &HistoryStore, query: &str)
             open_btn.set_tooltip_text(Some("Open containing folder"));
             open_btn.set_valign(gtk4::Align::Center);
             let dir = parent.to_path_buf();
+            let rt_open = rt.clone();
             open_btn.connect_clicked(move |_| {
-                let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                open_external_reaped(&rt_open, dir.as_os_str().to_os_string());
             });
             row.add_suffix(&open_btn);
         }
@@ -311,16 +487,28 @@ fn conflict_from_index(idx: u32) -> ConflictPolicy {
     }
 }
 
-fn populate_network_page(
+fn request_network_diagnostics(state: &Rc<RefCell<SharedState>>, notify: bool) {
+    let (rt, tx) = {
+        let g = state.borrow();
+        (g.rt.clone(), g.ui_tx.clone())
+    };
+    rt.spawn_blocking(move || {
+        let report = collect_diagnostics();
+        let _ = tx.send(UiEvent::DiagnosticsReady { report, notify });
+    });
+}
+
+fn render_network_page(
     container: &gtk4::Box,
+    report: &DiagnosticsReport,
     state: &Rc<RefCell<SharedState>>,
+    settings: &Rc<RefCell<Settings>>,
     toast_overlay: &adw::ToastOverlay,
 ) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
 
-    let report = collect_diagnostics();
     let (identity_opt, current_pin) = {
         let st = state.borrow();
         (st.identity.clone(), st.pinned_interface.clone())
@@ -336,12 +524,14 @@ fn populate_network_page(
         let alias_row = adw::ActionRow::builder()
             .title(&id.alias)
             .subtitle(&id.device_model)
+            .use_markup(false)
             .build();
         alias_row.add_suffix(&make_pill("mTLS", true));
 
         let fp_row = adw::ActionRow::builder()
             .title("SHA-256 Fingerprint")
             .subtitle(&id.fingerprint)
+            .use_markup(false)
             .selectable(true)
             .build();
         let copy_fp = gtk4::Button::from_icon_name("edit-copy-symbolic");
@@ -382,6 +572,7 @@ fn populate_network_page(
         .selected(selected_idx)
         .build();
     let st_pin = state.clone();
+    let s_pin = settings.clone();
     let choices_clone = iface_choices.clone();
     let ov_pin = toast_overlay.clone();
     pin_row.connect_selected_notify(move |row| {
@@ -394,8 +585,29 @@ fn populate_network_page(
         let label = pinned
             .clone()
             .unwrap_or_else(|| "Auto (filter bridges)".to_string());
-        st_pin.borrow_mut().pinned_interface = pinned;
-        show_toast(&ov_pin, &format!("Interface set to {label}"));
+        let (rt, tx, listening) = {
+            let mut st = st_pin.borrow_mut();
+            st.pinned_interface = pinned.clone();
+            (
+                st.rt.clone(),
+                st.ui_tx.clone(),
+                st.listener_state == ListenerState::Running,
+            )
+        };
+        let snapshot = {
+            let mut g = s_pin.borrow_mut();
+            g.pinned_interface = pinned;
+            g.clone()
+        };
+        persist_settings_async(&rt, snapshot, tx);
+        if listening {
+            show_toast(
+                &ov_pin,
+                &format!("Interface set to {label} (restart Receive to apply)"),
+            );
+        } else {
+            show_toast(&ov_pin, &format!("Interface set to {label}"));
+        }
     });
     pin_group.add(&pin_row);
     page.add(&pin_group);
@@ -412,6 +624,7 @@ fn populate_network_page(
             &adw::ActionRow::builder()
                 .title("No active LAN interfaces detected")
                 .subtitle("Check Wi-Fi or Ethernet connectivity")
+                .use_markup(false)
                 .build(),
         );
     } else {
@@ -424,6 +637,7 @@ fn populate_network_page(
             let row = adw::ActionRow::builder()
                 .title(&iface.name)
                 .subtitle(format!("IPv4: {v4} · IPv6 addresses: {}", iface.ipv6.len()))
+                .use_markup(false)
                 .selectable(true)
                 .build();
             row.add_suffix(&make_pill("active", false));
@@ -440,6 +654,7 @@ fn populate_network_page(
             &adw::ActionRow::builder()
                 .title("Filtered virtual bridges")
                 .subtitle(names.join(", "))
+                .use_markup(false)
                 .build(),
         );
     }
@@ -503,9 +718,7 @@ fn populate_network_page(
             } else {
                 (
                     "ufw active — check port".to_string(),
-                    status_note
-                        .clone()
-                        .unwrap_or_else(|| fix_command.clone()),
+                    status_note.clone().unwrap_or_else(|| fix_command.clone()),
                     "check",
                     true,
                     Some(fix_command.clone()),
@@ -530,6 +743,7 @@ fn populate_network_page(
     let fw_row = adw::ActionRow::builder()
         .title(&fw_title)
         .subtitle(&fw_subtitle)
+        .use_markup(false)
         .selectable(true)
         .build();
     fw_row.add_suffix(&make_pill(fw_pill_text, fw_pill_red));
@@ -551,12 +765,10 @@ fn populate_network_page(
     refresh_btn.add_css_class("sff-soft-btn");
     refresh_btn.set_halign(gtk4::Align::Start);
     refresh_btn.set_margin_top(12);
-    let cont_clone = container.clone();
     let st_clone = state.clone();
-    let ov_clone = toast_overlay.clone();
-    refresh_btn.connect_clicked(move |_| {
-        populate_network_page(&cont_clone, &st_clone, &ov_clone);
-        show_toast(&ov_clone, "Diagnostics refreshed");
+    refresh_btn.connect_clicked(move |btn| {
+        btn.set_sensitive(false);
+        request_network_diagnostics(&st_clone, true);
     });
 
     let refresh_wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -567,11 +779,12 @@ fn populate_network_page(
     container.append(&page);
 }
 
-type FileQueueCallback = Rc<RefCell<Option<Rc<dyn Fn(Vec<PathBuf>)>>>>;
+type FileQueueCallback = Rc<RefCell<Option<Rc<dyn Fn(Vec<PathBuf>, usize)>>>>;
 
 fn build_ui(
     app: &adw::Application,
     initial_files: Vec<PathBuf>,
+    initial_skipped_non_local: usize,
     settings: Rc<RefCell<Settings>>,
     log_handle: Option<LogHandle>,
     queue_cb_slot: &FileQueueCallback,
@@ -586,18 +799,13 @@ fn build_ui(
     );
     let cfg_dir = config_dir();
     let d_dir = data_dir();
-    let identity = cfg_dir
-        .as_ref()
-        .and_then(|dir| DeviceIdentity::load_or_create(dir, false).ok())
-        .map(Arc::new);
-    let peers = d_dir
-        .as_ref()
-        .and_then(|dir| PeerStore::load(dir).ok())
-        .map(|s| s.peers)
+    let initial_peer_store = d_dir
+        .as_deref()
+        .map(PeerStore::empty_at)
         .unwrap_or_default();
-    let history = d_dir
-        .as_ref()
-        .and_then(|dir| HistoryStore::load(dir).ok())
+    let initial_history = d_dir
+        .as_deref()
+        .map(HistoryStore::empty_at)
         .unwrap_or_default();
 
     let initial_save_dir = settings.borrow().effective_save_dir();
@@ -605,21 +813,105 @@ fn build_ui(
     let initial_pin = settings.borrow().pinned_interface.clone();
 
     let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
+    let shared_peer_store = Arc::new(TokioMutex::new(initial_peer_store));
     let state = Rc::new(RefCell::new(SharedState {
-        rt,
-        identity,
-        data_dir: d_dir,
-        peers,
-        history,
-        selected_files: initial_files,
+        rt: rt.clone(),
+        identity: None,
+        peer_store: shared_peer_store.clone(),
+        peers: Vec::new(),
+        history: initial_history,
+        selected_files: Vec::new(),
         pinned_interface: initial_pin,
         save_dir: initial_save_dir,
         conflict_policy: initial_conflict,
-        server: Some(Arc::new(TokioMutex::new(None))),
-        ui_tx,
+        server: Arc::new(TokioMutex::new(None)),
+        ui_tx: ui_tx.clone(),
         sending: false,
-        listening: false,
+        clipboard_sending: false,
+        listener_state: ListenerState::Stopped,
+        closing: false,
     }));
+
+    // Offload identity keygen/load, PeerStore load, HistoryStore load, and initial file sizing.
+    {
+        let rt_boot = rt.clone();
+        let tx_boot = ui_tx.clone();
+        let store_boot = shared_peer_store.clone();
+        let cfg_boot = cfg_dir.clone();
+        let data_boot = d_dir.clone();
+        rt_boot.spawn(async move {
+            let (id_res, peers_res, hist_res) = tokio::task::spawn_blocking(move || {
+                let id_res = match cfg_boot {
+                    Some(dir) => DeviceIdentity::load_or_create(&dir, false)
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string()),
+                    None => Err("Config directory unavailable".to_string()),
+                };
+                let peers_res = match &data_boot {
+                    Some(dir) => match PeerStore::load(dir) {
+                        Ok(s) => (s, None),
+                        Err(err) => (
+                            PeerStore::empty_at(dir),
+                            Some(format!("Could not load peers.json: {err}")),
+                        ),
+                    },
+                    None => (
+                        PeerStore::default(),
+                        Some("Data directory unavailable; peer persistence disabled".to_string()),
+                    ),
+                };
+                let hist_res = match &data_boot {
+                    Some(dir) => match HistoryStore::load(dir) {
+                        Ok(s) => (s, None),
+                        Err(err) => (
+                            HistoryStore::empty_at(dir),
+                            Some(format!("Could not load history.json: {err}")),
+                        ),
+                    },
+                    None => (
+                        HistoryStore::default(),
+                        Some(
+                            "Data directory unavailable; history persistence disabled".to_string(),
+                        ),
+                    ),
+                };
+                (id_res, peers_res, hist_res)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    Err(format!("Startup worker panicked: {e}")),
+                    (PeerStore::default(), Some(e.to_string())),
+                    (HistoryStore::default(), Some(e.to_string())),
+                )
+            });
+
+            let (loaded_peers_store, peers_error) = peers_res;
+            let peers_vec = loaded_peers_store.peers.clone();
+            *store_boot.lock().await = loaded_peers_store;
+            let (history, history_error) = hist_res;
+
+            let _ = tx_boot.send(UiEvent::BootstrapReady {
+                identity: id_res,
+                peers: peers_vec,
+                peers_error,
+                history,
+                history_error,
+            });
+        });
+    }
+
+    if !initial_files.is_empty() || initial_skipped_non_local > 0 {
+        let tx_init = ui_tx.clone();
+        rt.spawn_blocking(move || {
+            let (files, skipped_local) = expand_paths_to_queued_files(initial_files);
+            let _ = tx_init.send(UiEvent::FilesQueued {
+                files,
+                skipped_non_local: initial_skipped_non_local + skipped_local,
+                source_label: "launcher",
+            });
+        });
+    }
 
     let toast_overlay = adw::ToastOverlay::new();
     let stack = adw::ViewStack::new();
@@ -663,7 +955,7 @@ fn build_ui(
     // Drop zone + file chooser
     let drop_zone = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     drop_zone.add_css_class("sff-drop-zone");
-    let drop_label = gtk4::Label::new(Some("Drop files here, or pick files to send"));
+    let drop_label = gtk4::Label::new(Some("Drop files or folders here, or pick files to send"));
     drop_label.add_css_class("sff-editorial");
     let pick_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     pick_row.set_halign(gtk4::Align::Center);
@@ -720,36 +1012,45 @@ fn build_ui(
     let peers_list = gtk4::ListBox::new();
     peers_list.add_css_class("boxed-list");
     peers_list.set_selection_mode(gtk4::SelectionMode::None);
-    rebuild_peer_rows(&peers_list, &state.borrow().peers, &target_entry, &toast_overlay);
+    rebuild_peer_rows(
+        &peers_list,
+        &state.borrow().peers,
+        &target_entry,
+        &toast_overlay,
+    );
     send_root.append(&peers_heading);
     send_root.append(&peers_list);
 
     send_scroll.set_child(Some(&send_root));
     stack.add_titled_with_icon(&send_scroll, Some("send"), "Send", "document-send-symbolic");
 
-    // Drag-and-drop wiring
+    // Drag-and-drop wiring (offloads folder expansion & metadata stat off main thread).
     let drop_target = gtk4::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
     {
         let st = state.clone();
-        let fl = files_list.clone();
-        let ov = toast_overlay.clone();
         drop_target.connect_drop(move |_, value, _, _| {
             if let Ok(file_list) = value.get::<gdk::FileList>() {
-                let mut added = 0usize;
-                let mut guard = st.borrow_mut();
+                let mut local_paths = Vec::new();
+                let mut non_local = 0usize;
                 for f in file_list.files() {
-                    if let Some(path) = f.path()
-                        && path.is_file()
-                        && !guard.selected_files.contains(&path)
-                    {
-                        guard.selected_files.push(path);
-                        added += 1;
+                    if let Some(path) = f.path() {
+                        local_paths.push(path);
+                    } else {
+                        non_local += 1;
                     }
                 }
-                rebuild_selected_files(&fl, &guard.selected_files);
-                if added > 0 {
-                    show_toast(&ov, &format!("Added {added} file(s)"));
-                }
+                let (rt_c, tx_c) = {
+                    let g = st.borrow();
+                    (g.rt.clone(), g.ui_tx.clone())
+                };
+                rt_c.spawn_blocking(move || {
+                    let (files, skipped_local) = expand_paths_to_queued_files(local_paths);
+                    let _ = tx_c.send(UiEvent::FilesQueued {
+                        files,
+                        skipped_non_local: non_local + skipped_local,
+                        source_label: "drop",
+                    });
+                });
                 return true;
             }
             false
@@ -804,6 +1105,7 @@ fn build_ui(
     let save_row = adw::ActionRow::builder()
         .title("Save Folder")
         .subtitle(state.borrow().save_dir.display().to_string())
+        .use_markup(false)
         .build();
     let pick_dir_btn = gtk4::Button::with_label("Change");
     pick_dir_btn.add_css_class("sff-soft-btn");
@@ -822,12 +1124,17 @@ fn build_ui(
         let s = settings.clone();
         conflict_row.connect_selected_notify(move |row| {
             let pol = conflict_from_index(row.selected());
-            st.borrow_mut().conflict_policy = pol;
-            let mut g = s.borrow_mut();
-            g.conflict_policy = pol;
-            if let Some(cfg) = config_dir() {
-                let _ = g.save(&cfg);
-            }
+            let (rt_c, tx_c) = {
+                let mut g = st.borrow_mut();
+                g.conflict_policy = pol;
+                (g.rt.clone(), g.ui_tx.clone())
+            };
+            let snapshot = {
+                let mut g = s.borrow_mut();
+                g.conflict_policy = pol;
+                g.clone()
+            };
+            persist_settings_async(&rt_c, snapshot, tx_c);
         });
     }
     controls.append(&conflict_row);
@@ -840,15 +1147,21 @@ fn build_ui(
         .active(settings.borrow().auto_accept_all)
         .build();
     {
+        let st = state.clone();
         let s = settings.clone();
         let ov = toast_overlay.clone();
         auto_accept_row.connect_active_notify(move |row| {
             let active = row.is_active();
-            let mut g = s.borrow_mut();
-            g.auto_accept_all = active;
-            if let Some(cfg) = config_dir() {
-                let _ = g.save(&cfg);
-            }
+            let (rt_c, tx_c) = {
+                let g = st.borrow();
+                (g.rt.clone(), g.ui_tx.clone())
+            };
+            let snapshot = {
+                let mut g = s.borrow_mut();
+                g.auto_accept_all = active;
+                g.clone()
+            };
+            persist_settings_async(&rt_c, snapshot, tx_c);
             if active {
                 show_toast(
                     &ov,
@@ -865,13 +1178,19 @@ fn build_ui(
         .active(settings.borrow().plain_http)
         .build();
     {
+        let st = state.clone();
         let s = settings.clone();
         http_mode_row.connect_active_notify(move |row| {
-            let mut g = s.borrow_mut();
-            g.plain_http = row.is_active();
-            if let Some(cfg) = config_dir() {
-                let _ = g.save(&cfg);
-            }
+            let (rt_c, tx_c) = {
+                let g = st.borrow();
+                (g.rt.clone(), g.ui_tx.clone())
+            };
+            let snapshot = {
+                let mut g = s.borrow_mut();
+                g.plain_http = row.is_active();
+                g.clone()
+            };
+            persist_settings_async(&rt_c, snapshot, tx_c);
         });
     }
     controls.append(&http_mode_row);
@@ -889,6 +1208,7 @@ fn build_ui(
         &adw::ActionRow::builder()
             .title("Waiting for incoming files")
             .subtitle("Start listening above to accept transfers")
+            .use_markup(false)
             .build(),
     );
     recv_root.append(&recent_heading);
@@ -927,7 +1247,7 @@ fn build_ui(
     let hist_list = gtk4::ListBox::new();
     hist_list.add_css_class("boxed-list");
     hist_list.set_selection_mode(gtk4::SelectionMode::None);
-    rebuild_history_rows(&hist_list, &state.borrow().history, "");
+    rebuild_history_rows(&hist_list, &state.borrow().history, "", &rt);
     hist_root.append(&hist_list);
 
     hist_scroll.set_child(Some(&hist_root));
@@ -938,9 +1258,24 @@ fn build_ui(
         "document-open-recent-symbolic",
     );
 
-    // ---------- NETWORK TAB ----------
+    // ---------- NETWORK TAB (populated asynchronously off UI thread) ----------
     let net_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    populate_network_page(&net_box, &state, &toast_overlay);
+    {
+        let loading_page = adw::PreferencesPage::new();
+        let loading_group = adw::PreferencesGroup::builder()
+            .title("Network Diagnostics")
+            .build();
+        loading_group.add(
+            &adw::ActionRow::builder()
+                .title("Collecting LAN and firewall diagnostics…")
+                .subtitle("Running checks off the UI thread")
+                .use_markup(false)
+                .build(),
+        );
+        loading_page.add(&loading_group);
+        net_box.append(&loading_page);
+    }
+    request_network_diagnostics(&state, false);
     stack.add_titled_with_icon(
         &net_box,
         Some("network"),
@@ -1020,6 +1355,7 @@ fn build_ui(
         let banner = update_banner.clone();
         let ov = toast_overlay.clone();
         let s = settings.clone();
+        let st = state.clone();
         let win = window.clone();
         update_banner.connect_button_clicked(move |_| {
             let Some(rel) = rel_slot.borrow().clone() else {
@@ -1040,18 +1376,25 @@ fn build_ui(
             let rel_url = rel.html_url.clone();
             let rel_tag = rel.tag_name.clone();
             let s2 = s.clone();
+            let st2 = st.clone();
             let b2 = banner.clone();
             let ov2 = ov.clone();
             dialog.connect_response(None, move |_, resp| match resp {
                 "open" => {
-                    let _ = std::process::Command::new("xdg-open").arg(&rel_url).spawn();
+                    let rt_open = st2.borrow().rt.clone();
+                    open_external_reaped(&rt_open, rel_url.clone());
                 }
                 "skip" => {
-                    let mut g = s2.borrow_mut();
-                    g.skipped_version = Some(rel_tag.clone());
-                    if let Some(cfg) = config_dir() {
-                        let _ = g.save(&cfg);
-                    }
+                    let (rt_c, tx_c) = {
+                        let g = st2.borrow();
+                        (g.rt.clone(), g.ui_tx.clone())
+                    };
+                    let snapshot = {
+                        let mut g = s2.borrow_mut();
+                        g.skipped_version = Some(rel_tag.clone());
+                        g.clone()
+                    };
+                    persist_settings_async(&rt_c, snapshot, tx_c);
                     b2.set_revealed(false);
                     show_toast(&ov2, &format!("Skipped {rel_tag}"));
                 }
@@ -1061,7 +1404,7 @@ fn build_ui(
         });
     }
 
-    // ---------- SETTINGS TAB (5th tab, Idea 3) ----------
+    // ---------- SETTINGS TAB (5th tab) ----------
     let on_check_manual = {
         let f = trigger_update_check.clone();
         Rc::new(move || f(true))
@@ -1069,6 +1412,7 @@ fn build_ui(
     let on_settings_changed = Rc::new(|_s: &Settings| {});
     let settings_page = settings_page::build_settings_page(
         &window,
+        rt.clone(),
         &toast_overlay,
         settings.clone(),
         log_handle,
@@ -1082,53 +1426,65 @@ fn build_ui(
         "emblem-system-symbolic",
     );
 
-    // Expose callback so subsequent `connect_open` calls queue files into the open window.
+    // Expose callback so subsequent `connect_open` calls queue files/folders asynchronously.
     {
         let st_q = state.clone();
-        let fl_q = files_list.clone();
         let stk_q = stack.clone();
-        let ov_q = toast_overlay.clone();
         let win_q = window.clone();
-        *queue_cb_slot.borrow_mut() = Some(Rc::new(move |paths: Vec<PathBuf>| {
-            let mut added = 0usize;
-            let mut guard = st_q.borrow_mut();
-            for p in paths {
-                if p.is_file() && !guard.selected_files.contains(&p) {
-                    guard.selected_files.push(p);
-                    added += 1;
-                }
-            }
-            rebuild_selected_files(&fl_q, &guard.selected_files);
+        *queue_cb_slot.borrow_mut() = Some(Rc::new(move |paths: Vec<PathBuf>, non_local: usize| {
+            let (rt_c, tx_c) = {
+                let g = st_q.borrow();
+                (g.rt.clone(), g.ui_tx.clone())
+            };
+            rt_c.spawn_blocking(move || {
+                let (files, skipped_local) = expand_paths_to_queued_files(paths);
+                let _ = tx_c.send(UiEvent::FilesQueued {
+                    files,
+                    skipped_non_local: non_local + skipped_local,
+                    source_label: "launcher",
+                });
+            });
             stk_q.set_visible_child_name("send");
             win_q.present();
-            if added > 0 {
-                show_toast(&ov_q, &format!("Queued {added} file(s) from launcher"));
-            }
         }));
     }
 
     // ---------- BUTTON HANDLERS ----------
     {
         let st = state.clone();
-        let fl = files_list.clone();
         let win = window.clone();
         choose_btn.connect_clicked(move |_| {
-            let dialog = gtk4::FileDialog::builder().title("Choose files to send").build();
+            let dialog = gtk4::FileDialog::builder()
+                .title("Choose files to send")
+                .build();
             let st2 = st.clone();
-            let fl2 = fl.clone();
             dialog.open_multiple(Some(&win), gio::Cancellable::NONE, move |res| {
                 if let Ok(model) = res {
-                    let mut guard = st2.borrow_mut();
+                    let mut paths = Vec::new();
+                    let mut non_local = 0usize;
                     for i in 0..model.n_items() {
                         if let Some(obj) = model.item(i)
                             && let Ok(file) = obj.downcast::<gio::File>()
-                            && let Some(path) = file.path()
-                            && !guard.selected_files.contains(&path)
                         {
-                            guard.selected_files.push(path);
+                            if let Some(path) = file.path() {
+                                paths.push(path);
+                            } else {
+                                non_local += 1;
+                            }
                         }
                     }
-                    rebuild_selected_files(&fl2, &guard.selected_files);
+                    let (rt_c, tx_c) = {
+                        let g = st2.borrow();
+                        (g.rt.clone(), g.ui_tx.clone())
+                    };
+                    rt_c.spawn_blocking(move || {
+                        let (files, skipped_local) = expand_paths_to_queued_files(paths);
+                        let _ = tx_c.send(UiEvent::FilesQueued {
+                            files,
+                            skipped_non_local: non_local + skipped_local,
+                            source_label: "picker",
+                        });
+                    });
                 }
             });
         });
@@ -1148,29 +1504,30 @@ fn build_ui(
         let st = state.clone();
         let ov = toast_overlay.clone();
         let te = target_entry.clone();
+        let cb = clip_btn.clone();
         clip_btn.connect_clicked(move |_| {
             let target = te.text().to_string();
-            if target.trim().is_empty() {
-                show_toast(&ov, "Enter or select a target peer first");
+            let (rt, id_opt, peers, tx, busy) = {
+                let g = st.borrow();
+                (
+                    g.rt.clone(),
+                    g.identity.clone(),
+                    g.peers.clone(),
+                    g.ui_tx.clone(),
+                    g.clipboard_sending,
+                )
+            };
+            if busy {
                 return;
             }
-            let (rt, id_opt, peers, tx) = {
-                let g = st.borrow();
-                (g.rt.clone(), g.identity.clone(), g.peers.clone(), g.ui_tx.clone())
-            };
-            let mut store_tmp = PeerStore::default();
-            store_tmp.peers = peers;
-            let (ip, label, expected_fp) = if let Some(p) = store_tmp.resolve(&target) {
-                (p.ip.clone(), p.alias.clone(), p.fingerprint.clone())
-            } else {
-                match parse_peer_addr(&target, DEFAULT_FAST_PORT) {
-                    Ok((ip, _)) => (ip.clone(), ip, None),
-                    Err(e) => {
-                        show_toast(&ov, &format!("Invalid target: {e}"));
+            let (ip, target_port, label, expected_fp) =
+                match resolve_clipboard_target(&target, &peers) {
+                    Ok(resolved) => resolved,
+                    Err(msg) => {
+                        show_toast(&ov, &msg);
                         return;
                     }
-                }
-            };
+                };
             let Some(expected_fp) = expected_fp else {
                 show_toast(
                     &ov,
@@ -1179,19 +1536,19 @@ fn build_ui(
                 return;
             };
             let Some(id) = id_opt else {
-                show_toast(&ov, "Device identity unavailable");
+                show_toast(&ov, "Device identity is still loading; try again in a moment");
                 return;
             };
-            let addr = if ip.contains(':') && !ip.starts_with('[') {
-                format!("[{ip}]:{DEFAULT_FAST_PORT}")
-            } else {
-                format!("{ip}:{DEFAULT_FAST_PORT}")
-            };
+            let addr = format!("{}:{target_port}", format_url_host(&ip));
             let alias = id.alias.clone();
             let Some(display) = gdk::Display::default() else {
                 show_toast(&ov, "Clipboard unavailable");
                 return;
             };
+            st.borrow_mut().clipboard_sending = true;
+            cb.set_sensitive(false);
+            let st2 = st.clone();
+            let cb2 = cb.clone();
             let ov2 = ov.clone();
             display
                 .clipboard()
@@ -1215,32 +1572,50 @@ fn build_ui(
                             .await
                             .map(|()| {
                                 format!(
-                                    "Sent {len} bytes of clipboard text over pinned mTLS to {label2}"
+                                    "Sent {len} bytes of clipboard text over pinned mTLS to {label2} ({addr})"
                                 )
                             })
                             .map_err(|e| e.to_string());
                             let _ = tx2.send(UiEvent::ClipboardFinished { result: r });
                         });
                     }
-                    _ => show_toast(&ov2, "Clipboard has no text to send"),
+                    _ => {
+                        st2.borrow_mut().clipboard_sending = false;
+                        cb2.set_sensitive(true);
+                        show_toast(&ov2, "Clipboard has no text to send");
+                    }
                 });
         });
     }
 
     {
         let st = state.clone();
+        let s = settings.clone();
         let sr = save_row.clone();
         let win = window.clone();
         pick_dir_btn.connect_clicked(move |_| {
-            let dialog = gtk4::FileDialog::builder().title("Choose save folder").build();
+            let dialog = gtk4::FileDialog::builder()
+                .title("Choose save folder")
+                .build();
             let st2 = st.clone();
+            let s2 = s.clone();
             let sr2 = sr.clone();
             dialog.select_folder(Some(&win), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(path) = file.path()
                 {
                     sr2.set_subtitle(&path.display().to_string());
-                    st2.borrow_mut().save_dir = path;
+                    let (rt_c, tx_c) = {
+                        let mut g = st2.borrow_mut();
+                        g.save_dir = path.clone();
+                        (g.rt.clone(), g.ui_tx.clone())
+                    };
+                    let snapshot = {
+                        let mut g = s2.borrow_mut();
+                        g.save_dir = Some(path);
+                        g.clone()
+                    };
+                    persist_settings_async(&rt_c, snapshot, tx_c);
                 }
             });
         });
@@ -1251,27 +1626,24 @@ fn build_ui(
         let ov = toast_overlay.clone();
         let btn = discover_btn.clone();
         discover_btn.connect_clicked(move |_| {
-            let (rt, id_opt, d_dir, pin_if, tx) = {
+            let (rt, id_opt, peer_store, pin_if, tx) = {
                 let g = st.borrow();
                 (
                     g.rt.clone(),
                     g.identity.clone(),
-                    g.data_dir.clone(),
+                    g.peer_store.clone(),
                     g.pinned_interface.clone(),
                     g.ui_tx.clone(),
                 )
             };
             let Some(id) = id_opt else {
-                show_toast(&ov, "Device identity unavailable");
+                show_toast(&ov, "Device identity is still loading; try again in a moment");
                 return;
             };
             btn.set_sensitive(false);
             show_toast(&ov, "Scanning LAN via UDP multicast…");
             rt.spawn(async move {
-                let mut store = d_dir
-                    .as_ref()
-                    .and_then(|d| PeerStore::load(d).ok())
-                    .unwrap_or_default();
+                let mut temp_store = peer_store.lock().await.clone();
                 let res = discover_peers_v2(
                     &id,
                     DEFAULT_PORT,
@@ -1279,24 +1651,40 @@ fn build_ui(
                     pin_if.as_deref(),
                     true,
                     Duration::from_secs(3),
-                    &mut store,
+                    &mut temp_store,
                 )
                 .await;
-                let _ = store.save();
-                match res {
-                    Ok(_) => {
-                        let _ = tx.send(UiEvent::PeersDiscovered {
-                            peers: store.peers,
-                            error: None,
-                        });
+
+                // Merge discovered peers back into the single shared PeerStore cleanly.
+                let (peers_out, snap_res) = {
+                    let mut guard = peer_store.lock().await;
+                    if let Ok(found) = &res {
+                        for rec in found {
+                            let verified = rec.protocol == ProtocolType::Https
+                                && rec.fingerprint.is_some();
+                            guard.upsert_with_verification(rec.clone(), verified);
+                        }
                     }
-                    Err(err) => {
-                        let _ = tx.send(UiEvent::PeersDiscovered {
-                            peers: store.peers,
-                            error: Some(err.to_string()),
-                        });
+                    (guard.peers.clone(), guard.snapshot_for_save())
+                };
+                let mut err_msg = res.err().map(|e| e.to_string());
+                match snap_res {
+                    Ok(snap) => {
+                        if let Err(save_err) = PeerStore::persist_snapshot(snap).await
+                            && err_msg.is_none()
+                        {
+                            err_msg = Some(format!("Failed to save peers: {save_err}"));
+                        }
                     }
+                    Err(ser_err) if err_msg.is_none() => {
+                        err_msg = Some(format!("Failed to serialize peers: {ser_err}"));
+                    }
+                    _ => {}
                 }
+                let _ = tx.send(UiEvent::PeersDiscovered {
+                    peers: peers_out,
+                    error: err_msg,
+                });
             });
         });
     }
@@ -1314,7 +1702,7 @@ fn build_ui(
                 show_toast(&ov, "Enter or select a target peer first");
                 return;
             }
-            let (rt, id_opt, files, peers, pin_if, tx, sending) = {
+            let (rt, id_opt, queued, peers, pin_if, tx, sending) = {
                 let g = st.borrow();
                 (
                     g.rt.clone(),
@@ -1329,12 +1717,12 @@ fn build_ui(
             if sending {
                 return;
             }
-            if files.is_empty() {
+            if queued.is_empty() {
                 show_toast(&ov, "Choose or drop at least one file");
                 return;
             }
             let Some(id) = id_opt else {
-                show_toast(&ov, "Device identity unavailable");
+                show_toast(&ov, "Device identity is still loading; try again in a moment");
                 return;
             };
 
@@ -1365,8 +1753,8 @@ fn build_ui(
             sl.set_text("Connecting…");
             sl.set_visible(true);
 
+            let files: Vec<PathBuf> = queued.into_iter().map(|q| q.path).collect();
             let tx_prog = tx.clone();
-            let sent_paths = files.clone();
             rt.spawn(async move {
                 let allow_fallback = fp.is_none() && proto == ProtocolType::Https;
                 let res = send_files_v2(
@@ -1392,23 +1780,58 @@ fn build_ui(
                     },
                 )
                 .await;
-                let msg = res
-                    .map(|o| {
-                        (
-                            o.files_sent,
-                            o.total_bytes,
-                            o.average_bps,
+                let msg = match res {
+                    Ok(o) => {
+                        let sent_paths = o.sent_paths;
+                        let sent_files = tokio::task::spawn_blocking(move || {
+                            sent_paths
+                                .into_iter()
+                                .map(|p| {
+                                    let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                                    (p, sz)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        Ok(SendOutcomeUi {
+                            files_sent: o.files_sent,
+                            skipped_files: o.skipped_files,
+                            total_bytes: o.total_bytes,
+                            average_bps: o.average_bps,
                             label,
-                            sent_paths,
-                            o.peer_fingerprint,
-                            o.protocol_used,
-                        )
-                    })
-                    .map_err(|e| e.to_string());
+                            sent_files,
+                            protocol_used: o.protocol_used,
+                        })
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
                 let _ = tx.send(UiEvent::SendFinished { result: msg });
             });
         });
     }
+
+    let set_receive_controls_sensitive = {
+        let pd = pick_dir_btn.clone();
+        let cr = conflict_row.clone();
+        let aa = auto_accept_row.clone();
+        let hm = http_mode_row.clone();
+        Rc::new(move |editable: bool| {
+            pd.set_sensitive(editable);
+            cr.set_sensitive(editable);
+            aa.set_sensitive(editable);
+            hm.set_sensitive(editable);
+            let tip = if editable {
+                None
+            } else {
+                Some("Stop listening to change receive settings")
+            };
+            pd.set_tooltip_text(tip);
+            cr.set_tooltip_text(tip);
+            aa.set_tooltip_text(tip);
+            hm.set_tooltip_text(tip);
+        })
+    };
 
     {
         let st = state.clone();
@@ -1416,113 +1839,141 @@ fn build_ui(
         let tb = toggle_btn.clone();
         let aa = auto_accept_row.clone();
         let hm = http_mode_row.clone();
+        let set_ctrls = set_receive_controls_sensitive.clone();
         toggle_btn.connect_clicked(move |_| {
-            let (rt, id_opt, d_dir, pin_if, save_dir, policy, srv_slot, tx, listening) = {
+            let (rt, id_opt, peer_store, pin_if, save_dir, policy, srv_slot, tx, lstate) = {
                 let g = st.borrow();
                 (
                     g.rt.clone(),
                     g.identity.clone(),
-                    g.data_dir.clone(),
+                    g.peer_store.clone(),
                     g.pinned_interface.clone(),
                     g.save_dir.clone(),
                     g.conflict_policy,
-                    g.server.clone().unwrap(),
+                    g.server.clone(),
                     g.ui_tx.clone(),
-                    g.listening,
+                    g.listener_state,
                 )
             };
-            tb.set_sensitive(false);
-            if listening {
-                rt.spawn(async move {
-                    let old = srv_slot.lock().await.take();
-                    if let Some(s) = old {
-                        s.stop().await;
-                    }
-                    let _ = tx.send(UiEvent::ServerState {
-                        running: false,
-                        port: DEFAULT_PORT,
-                        protocol: ProtocolType::Https,
-                        multicast: false,
-                        error: None,
-                    });
-                });
-            } else {
-                let Some(id) = id_opt else {
-                    tb.set_sensitive(true);
-                    show_toast(&ov, "Device identity unavailable");
-                    return;
-                };
-                let protocol = if hm.is_active() {
-                    ProtocolType::Http
-                } else {
-                    ProtocolType::Https
-                };
-                let auto_accept = aa.is_active();
-                rt.spawn(async move {
-                    let peer_store = d_dir
-                        .as_ref()
-                        .and_then(|d| PeerStore::load(d).ok())
-                        .map(|s| Arc::new(TokioMutex::new(s)));
-                    let (recv_tx, mut recv_rx) = tokio::sync::mpsc::channel(32);
-                    let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel(16);
-                    match start_receive_server_with_approval(
-                        id,
-                        ReceiveServerOptions {
+            match lstate {
+                ListenerState::Starting | ListenerState::Stopping => {}
+                ListenerState::Running => {
+                    st.borrow_mut().listener_state = ListenerState::Stopping;
+                    tb.set_sensitive(false);
+                    rt.spawn(async move {
+                        let old = srv_slot.lock().await.take();
+                        if let Some(s) = old {
+                            s.stop().await;
+                        }
+                        let _ = tx.send(UiEvent::ServerState {
+                            running: false,
                             port: DEFAULT_PORT,
-                            protocol,
-                            pin_interface: pin_if,
-                            save_dir,
-                            pin: None,
-                            enable_multicast: true,
-                            auto_accept,
-                            conflict_policy: policy,
-                        },
-                        peer_store,
-                        Some(recv_tx),
-                        Some(approval_tx),
-                    )
-                    .await
-                    {
-                        Ok(server) => {
-                            let port = server.port;
-                            let mc = server.multicast.is_some();
-                            let proto = server.protocol;
-                            *srv_slot.lock().await = Some(server);
-                            let _ = tx.send(UiEvent::ServerState {
-                                running: true,
-                                port,
-                                protocol: proto,
-                                multicast: mc,
-                                error: None,
-                            });
-                            let tx_approve = tx.clone();
-                            tokio::spawn(async move {
-                                while let Some(prompt) = approval_rx.recv().await {
-                                    if tx_approve.send(UiEvent::IncomingTransfer(prompt)).is_err() {
-                                        break;
-                                    }
+                            protocol: ProtocolType::Https,
+                            multicast: false,
+                            error: None,
+                        });
+                    });
+                }
+                ListenerState::Stopped => {
+                    let Some(id) = id_opt else {
+                        show_toast(&ov, "Device identity is still loading; try again in a moment");
+                        return;
+                    };
+                    st.borrow_mut().listener_state = ListenerState::Starting;
+                    tb.set_sensitive(false);
+                    set_ctrls(false);
+                    let protocol = if hm.is_active() {
+                        ProtocolType::Http
+                    } else {
+                        ProtocolType::Https
+                    };
+                    let auto_accept = aa.is_active();
+                    rt.spawn(async move {
+                        let (recv_tx, mut recv_rx) = tokio::sync::mpsc::channel(32);
+                        let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel(16);
+                        match start_receive_server_with_approval(
+                            id,
+                            ReceiveServerOptions {
+                                port: DEFAULT_PORT,
+                                protocol,
+                                pin_interface: pin_if,
+                                save_dir,
+                                pin: None,
+                                enable_multicast: true,
+                                auto_accept,
+                                conflict_policy: policy,
+                            },
+                            Some(peer_store),
+                            Some(recv_tx),
+                            Some(approval_tx),
+                        )
+                        .await
+                        {
+                            Ok(mut server) => {
+                                let port = server.port;
+                                let mc = server.multicast.is_some();
+                                let proto = server.protocol;
+                                let failure_rx = server.take_failure_rx();
+                                *srv_slot.lock().await = Some(server);
+                                let _ = tx.send(UiEvent::ServerState {
+                                    running: true,
+                                    port,
+                                    protocol: proto,
+                                    multicast: mc,
+                                    error: None,
+                                });
+                                if let Some(fail_rx) = failure_rx {
+                                    let tx_fail = tx.clone();
+                                    let srv_fail = srv_slot.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(err) = fail_rx.await {
+                                            if let Some(s) = srv_fail.lock().await.take() {
+                                                s.stop().await;
+                                            }
+                                            let _ = tx_fail.send(UiEvent::ServerState {
+                                                running: false,
+                                                port,
+                                                protocol: proto,
+                                                multicast: false,
+                                                error: Some(err),
+                                            });
+                                        }
+                                    });
                                 }
-                            });
-                            while let Some(f) = recv_rx.recv().await {
-                                let _ = tx.send(UiEvent::FileReceived {
-                                    file_name: f.file_name,
-                                    path: f.path,
-                                    bytes: f.bytes,
-                                    blake3_hex: f.blake3_hex,
+                                let tx_approve = tx.clone();
+                                tokio::spawn(async move {
+                                    while let Some(prompt) = approval_rx.recv().await {
+                                        if tx_approve
+                                            .send(UiEvent::IncomingTransfer(prompt))
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                });
+                                while let Some(f) = recv_rx.recv().await {
+                                    let _ = tx.send(UiEvent::FileReceived {
+                                        sender_alias: f.sender_alias,
+                                        file_name: f.file_name,
+                                        path: f.path,
+                                        bytes: f.bytes,
+                                        average_bps: f.average_bps,
+                                        blake3_hex: f.blake3_hex,
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.send(UiEvent::ServerState {
+                                    running: false,
+                                    port: DEFAULT_PORT,
+                                    protocol,
+                                    multicast: false,
+                                    error: Some(err.to_string()),
                                 });
                             }
                         }
-                        Err(err) => {
-                            let _ = tx.send(UiEvent::ServerState {
-                                running: false,
-                                port: DEFAULT_PORT,
-                                protocol,
-                                multicast: false,
-                                error: Some(err.to_string()),
-                            });
-                        }
-                    }
-                });
+                    });
+                }
             }
         });
     }
@@ -1530,34 +1981,46 @@ fn build_ui(
     {
         let st = state.clone();
         let hl = hist_list.clone();
+        let rt_h = rt.clone();
         search_entry.connect_search_changed(move |entry| {
             let q = entry.text().to_string();
-            rebuild_history_rows(&hl, &st.borrow().history, &q);
+            rebuild_history_rows(&hl, &st.borrow().history, &q, &rt_h);
         });
     }
 
     {
         let st = state.clone();
         let hl = hist_list.clone();
+        let se = search_entry.clone();
         let ov = toast_overlay.clone();
+        let rt_h = rt.clone();
         clear_hist_btn.connect_clicked(move |_| {
-            let mut guard = st.borrow_mut();
-            guard.history.clear();
-            let _ = guard.history.save();
-            rebuild_history_rows(&hl, &guard.history, "");
+            let (rt_c, tx_c) = {
+                let mut guard = st.borrow_mut();
+                guard.history.clear();
+                let rt_c = guard.rt.clone();
+                let tx_c = guard.ui_tx.clone();
+                persist_history_async(&rt_c, &guard.history, tx_c.clone());
+                rebuild_history_rows(&hl, &guard.history, "", &rt_h);
+                (rt_c, tx_c)
+            };
+            let _ = (rt_c, tx_c);
+            se.set_text("");
             show_toast(&ov, "History cleared");
         });
     }
 
-    // ---------- EVENT PUMP (80 ms GLib loop) ----------
+    // ---------- EVENT PUMP (80 ms GLib loop, cleanly removed on window close) ----------
     let st_pump = state.clone();
     let app_pump = app.clone();
     let win_pump = window.clone();
     let ov_pump = toast_overlay.clone();
     let pl_pump = peers_list.clone();
+    let fl_pump = files_list.clone();
     let te_pump = target_entry.clone();
     let db_pump = discover_btn.clone();
     let sb_pump = send_btn.clone();
+    let cb_pump = clip_btn.clone();
     let pb_pump = send_progress.clone();
     let sl_pump = send_stats_label.clone();
     let tb_pump = toggle_btn.clone();
@@ -1566,12 +2029,102 @@ fn build_ui(
     let rl_pump = recent_list.clone();
     let hl_pump = hist_list.clone();
     let se_pump = search_entry.clone();
+    let net_pump = net_box.clone();
     let settings_pump = settings.clone();
+    let set_ctrls_pump = set_receive_controls_sensitive.clone();
     let received_any = Rc::new(RefCell::new(false));
+    let last_diag_report: Rc<RefCell<Option<DiagnosticsReport>>> = Rc::new(RefCell::new(None));
+    let pump_source_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let shutdown_done = Rc::new(Cell::new(false));
 
-    glib::timeout_add_local(Duration::from_millis(80), move || {
+    let pump_id_inner = pump_source_id.clone();
+    let shutdown_done_pump = shutdown_done.clone();
+    let source_id = glib::timeout_add_local(Duration::from_millis(80), move || {
         while let Ok(evt) = ui_rx.try_recv() {
             match evt {
+                UiEvent::BootstrapReady {
+                    identity,
+                    peers,
+                    peers_error,
+                    history,
+                    history_error,
+                } => {
+                    let rt_h = {
+                        let mut g = st_pump.borrow_mut();
+                        match identity {
+                            Ok(id) => g.identity = Some(id),
+                            Err(err) => {
+                                show_toast(&ov_pump, &format!("Device identity error: {err}"));
+                            }
+                        }
+                        g.peers = peers;
+                        g.history = history;
+                        g.rt.clone()
+                    };
+                    rebuild_peer_rows(&pl_pump, &st_pump.borrow().peers, &te_pump, &ov_pump);
+                    rebuild_history_rows(
+                        &hl_pump,
+                        &st_pump.borrow().history,
+                        &se_pump.text(),
+                        &rt_h,
+                    );
+                    if let Some(report) = last_diag_report.borrow().as_ref() {
+                        render_network_page(
+                            &net_pump,
+                            report,
+                            &st_pump,
+                            &settings_pump,
+                            &ov_pump,
+                        );
+                    }
+                    if let Some(err) = peers_error {
+                        show_toast(&ov_pump, &err);
+                    }
+                    if let Some(err) = history_error {
+                        show_toast(&ov_pump, &err);
+                    }
+                }
+                UiEvent::DiagnosticsReady { report, notify } => {
+                    render_network_page(&net_pump, &report, &st_pump, &settings_pump, &ov_pump);
+                    *last_diag_report.borrow_mut() = Some(report);
+                    if notify {
+                        show_toast(&ov_pump, "Diagnostics refreshed");
+                    }
+                }
+                UiEvent::FilesQueued {
+                    files,
+                    skipped_non_local,
+                    source_label,
+                } => {
+                    let mut added = 0usize;
+                    {
+                        let mut g = st_pump.borrow_mut();
+                        for item in files {
+                            if !g.selected_files.iter().any(|e| e.path == item.path) {
+                                g.selected_files.push(item);
+                                added += 1;
+                            }
+                        }
+                        rebuild_selected_files(&fl_pump, &g.selected_files);
+                    }
+                    if added > 0 && skipped_non_local > 0 {
+                        show_toast(
+                            &ov_pump,
+                            &format!(
+                                "Added {added} file(s) from {source_label} ({skipped_non_local} non-local or unreadable item(s) skipped)"
+                            ),
+                        );
+                    } else if added > 0 {
+                        show_toast(&ov_pump, &format!("Added {added} file(s)"));
+                    } else if skipped_non_local > 0 {
+                        show_toast(
+                            &ov_pump,
+                            &format!(
+                                "Skipped {skipped_non_local} non-local or unreadable item(s)"
+                            ),
+                        );
+                    }
+                }
                 UiEvent::PeersDiscovered { peers, error } => {
                     db_pump.set_sensitive(true);
                     let count = peers.len();
@@ -1608,50 +2161,69 @@ fn build_ui(
                     sb_pump.set_sensitive(true);
                     st_pump.borrow_mut().sending = false;
                     match result {
-                        Ok((count, bytes, avg_bps, label, paths, _fp, proto_used)) => {
+                        Ok(out) => {
                             pb_pump.set_fraction(1.0);
-                            if count == 0 {
-                                sl_pump.set_text("Skipped identical (0 bytes sent)");
-                                show_toast(&ov_pump, "Skipped identical file(s)");
+                            if out.files_sent == 0 {
+                                let msg = if out.skipped_files > 0 {
+                                    format!(
+                                        "Skipped {} identical file(s) (0 bytes sent)",
+                                        out.skipped_files
+                                    )
+                                } else {
+                                    "No files sent (declined or empty)".to_string()
+                                };
+                                sl_pump.set_text(&msg);
+                                show_toast(&ov_pump, &msg);
                             } else {
-                                let proto_note = if proto_used == ProtocolType::Http {
+                                let proto_note = if out.protocol_used == ProtocolType::Http {
                                     " via unencrypted HTTP (no TLS pinning)"
                                 } else {
                                     " via HTTPS"
                                 };
+                                let skip_note = if out.skipped_files > 0 {
+                                    format!(" ({} skipped identical)", out.skipped_files)
+                                } else {
+                                    String::new()
+                                };
                                 let msg = format!(
-                                    "Sent {count} file(s) ({}) to {label}{proto_note} at {}",
-                                    format_bytes_mb(bytes),
-                                    format_speed_mbps(avg_bps)
+                                    "Sent {} file(s) ({}) to {}{proto_note} at {}{skip_note}",
+                                    out.files_sent,
+                                    format_bytes_mb(out.total_bytes),
+                                    out.label,
+                                    format_speed_mbps(out.average_bps),
                                 );
                                 sl_pump.set_text(&msg);
                                 show_toast(&ov_pump, &msg);
-                                send_desktop_notification(&app_pump, "SFF — Sent", &msg);
+                                if settings_pump.borrow().desktop_notifications {
+                                    send_desktop_notification(&app_pump, "SFF — Sent", &msg);
+                                }
 
                                 let mut guard = st_pump.borrow_mut();
-                                for p in paths {
+                                for (p, sz) in out.sent_files {
                                     let fname = p
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_default();
-                                    let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                                     guard.history.push(HistoryEntry {
                                         id: uuid::Uuid::new_v4().to_string(),
                                         direction: TransferDirection::Sent,
-                                        peer_alias: label.clone(),
+                                        peer_alias: out.label.clone(),
                                         file_name: fname,
                                         path: p,
                                         bytes: sz,
-                                        average_bps: avg_bps,
+                                        average_bps: out.average_bps,
                                         blake3_hex: None,
                                         timestamp_unix: now_unix(),
                                     });
                                 }
-                                let _ = guard.history.save();
+                                let rt_h = guard.rt.clone();
+                                let tx_h = guard.ui_tx.clone();
+                                persist_history_async(&rt_h, &guard.history, tx_h);
                                 rebuild_history_rows(
                                     &hl_pump,
                                     &guard.history,
                                     &se_pump.text(),
+                                    &rt_h,
                                 );
                             }
                         }
@@ -1662,10 +2234,14 @@ fn build_ui(
                         }
                     }
                 }
-                UiEvent::ClipboardFinished { result } => match result {
-                    Ok(msg) => show_toast(&ov_pump, &msg),
-                    Err(err) => show_toast(&ov_pump, &format!("Clipboard send failed: {err}")),
-                },
+                UiEvent::ClipboardFinished { result } => {
+                    st_pump.borrow_mut().clipboard_sending = false;
+                    cb_pump.set_sensitive(true);
+                    match result {
+                        Ok(msg) => show_toast(&ov_pump, &msg),
+                        Err(err) => show_toast(&ov_pump, &format!("Clipboard send failed: {err}")),
+                    }
+                }
                 UiEvent::ServerState {
                     running,
                     port,
@@ -1674,7 +2250,16 @@ fn build_ui(
                     error,
                 } => {
                     tb_pump.set_sensitive(true);
-                    st_pump.borrow_mut().listening = running;
+                    let was_closing = {
+                        let mut g = st_pump.borrow_mut();
+                        g.listener_state = if running {
+                            ListenerState::Running
+                        } else {
+                            ListenerState::Stopped
+                        };
+                        g.closing
+                    };
+                    set_ctrls_pump(!running);
                     if running {
                         rd_pump.remove_css_class("sff-dot-idle");
                         rd_pump.add_css_class("sff-dot");
@@ -1686,7 +2271,22 @@ fn build_ui(
                         rp_pump.remove_css_class("sff-pill");
                         rp_pump.add_css_class("sff-pill-red");
                         tb_pump.set_label("Stop Listening");
-                        show_toast(&ov_pump, &format!("Listening on port {port}"));
+                        if was_closing {
+                            // Window close arrived while starting: immediately tear down server.
+                            let (rt_c, srv_c, tx_c) = {
+                                let mut g = st_pump.borrow_mut();
+                                g.listener_state = ListenerState::Stopping;
+                                (g.rt.clone(), g.server.clone(), g.ui_tx.clone())
+                            };
+                            rt_c.spawn(async move {
+                                if let Some(s) = srv_c.lock().await.take() {
+                                    s.stop().await;
+                                }
+                                let _ = tx_c.send(UiEvent::ShutdownComplete);
+                            });
+                        } else {
+                            show_toast(&ov_pump, &format!("Listening on port {port}"));
+                        }
                     } else {
                         rd_pump.remove_css_class("sff-dot");
                         rd_pump.add_css_class("sff-dot-idle");
@@ -1696,20 +2296,20 @@ fn build_ui(
                         tb_pump.set_label("Start Listening");
                         if let Some(err) = error {
                             show_toast(&ov_pump, &format!("Listener error: {err}"));
-                        } else {
+                        } else if !was_closing {
                             show_toast(&ov_pump, "Stopped listening");
+                        }
+                        if was_closing {
+                            let _ = st_pump.borrow().ui_tx.send(UiEvent::ShutdownComplete);
                         }
                     }
                 }
                 UiEvent::IncomingTransfer(prompt) => {
                     let verify_line = if prompt.sender_verified {
-                        let short_fp: String = prompt
-                            .sender_fingerprint
-                            .as_deref()
-                            .unwrap_or("")
-                            .chars()
-                            .take(16)
-                            .collect();
+                        let short_fp = truncate_chars(
+                            prompt.sender_fingerprint.as_deref().unwrap_or(""),
+                            16,
+                        );
                         format!("mTLS verified ({short_fp}…)")
                     } else {
                         format!(
@@ -1791,9 +2391,11 @@ fn build_ui(
                     dialog.present();
                 }
                 UiEvent::FileReceived {
+                    sender_alias,
                     file_name,
                     path,
                     bytes,
+                    average_bps,
                     blake3_hex,
                 } => {
                     if !*received_any.borrow() {
@@ -1803,32 +2405,40 @@ fn build_ui(
                     let row = adw::ActionRow::builder()
                         .title(&file_name)
                         .subtitle(format!(
-                            "{} · blake3:{}",
+                            "{sender_alias} · {} · blake3:{}",
                             format_bytes_mb(bytes),
-                            &blake3_hex[..blake3_hex.len().min(12)]
+                            truncate_chars(&blake3_hex, 12)
                         ))
+                        .use_markup(false)
                         .build();
                     row.add_suffix(&make_pill("saved", true));
                     rl_pump.prepend(&row);
 
-                    let msg = format!("Received {file_name} ({})", format_bytes_mb(bytes));
+                    let msg = format!(
+                        "Received {file_name} ({}) from {sender_alias}",
+                        format_bytes_mb(bytes)
+                    );
                     show_toast(&ov_pump, &msg);
-                    send_desktop_notification(&app_pump, "SFF — Received", &msg);
+                    if settings_pump.borrow().desktop_notifications {
+                        send_desktop_notification(&app_pump, "SFF — Received", &msg);
+                    }
 
                     let mut guard = st_pump.borrow_mut();
                     guard.history.push(HistoryEntry {
                         id: uuid::Uuid::new_v4().to_string(),
                         direction: TransferDirection::Received,
-                        peer_alias: "LAN peer".to_string(),
+                        peer_alias: sender_alias,
                         file_name,
                         path,
                         bytes,
-                        average_bps: 0.0,
+                        average_bps,
                         blake3_hex: Some(blake3_hex),
                         timestamp_unix: now_unix(),
                     });
-                    let _ = guard.history.save();
-                    rebuild_history_rows(&hl_pump, &guard.history, &se_pump.text());
+                    let rt_h = guard.rt.clone();
+                    let tx_h = guard.ui_tx.clone();
+                    persist_history_async(&rt_h, &guard.history, tx_h);
+                    rebuild_history_rows(&hl_pump, &guard.history, &se_pump.text(), &rt_h);
                 }
                 UiEvent::UpdateCheckFinished { manual, result } => match result {
                     Ok(UpdateStatus::UpdateAvailable { release, .. }) => {
@@ -1865,35 +2475,74 @@ fn build_ui(
                         }
                     }
                 },
+                UiEvent::Toast { message } => {
+                    show_toast(&ov_pump, &message);
+                }
+                UiEvent::ShutdownComplete => {
+                    shutdown_done_pump.set(true);
+                    pump_id_inner.borrow_mut().take();
+                    win_pump.destroy();
+                    return glib::ControlFlow::Break;
+                }
             }
         }
         glib::ControlFlow::Continue
     });
+    *pump_source_id.borrow_mut() = Some(source_id);
 
     // Non-blocking startup update check (24h cooldown enforced in updater).
     if settings.borrow().auto_check_updates {
         trigger_update_check(false);
     }
 
-    // Gracefully stop listener if window closes.
+    // Gracefully stop listener without blocking the GTK main thread and remove timer SourceId.
     let st_close = state.clone();
-    window.connect_close_request(move |_| {
-        let rt_opt = {
-            let g = st_close.borrow();
-            if g.listening {
-                Some((g.rt.clone(), g.server.clone().unwrap()))
-            } else {
-                None
+    let pump_id_close = pump_source_id.clone();
+    let shutdown_done_close = shutdown_done.clone();
+    let queue_cb_close = queue_cb_slot.clone();
+    window.connect_close_request(move |win| {
+        *queue_cb_close.borrow_mut() = None;
+        if shutdown_done_close.get() {
+            if let Some(id) = pump_id_close.borrow_mut().take() {
+                id.remove();
+            }
+            return glib::Propagation::Proceed;
+        }
+        let action = {
+            let mut g = st_close.borrow_mut();
+            g.closing = true;
+            match g.listener_state {
+                ListenerState::Stopped => None,
+                ListenerState::Starting => Some((None, g.ui_tx.clone())),
+                ListenerState::Running | ListenerState::Stopping => {
+                    g.listener_state = ListenerState::Stopping;
+                    Some((Some((g.rt.clone(), g.server.clone())), g.ui_tx.clone()))
+                }
             }
         };
-        if let Some((rt, slot)) = rt_opt {
-            rt.block_on(async {
-                if let Some(s) = slot.lock().await.take() {
-                    s.stop().await;
+        match action {
+            None => {
+                if let Some(id) = pump_id_close.borrow_mut().take() {
+                    id.remove();
                 }
-            });
+                glib::Propagation::Proceed
+            }
+            Some((Some((rt_c, srv_c)), tx_c)) => {
+                win.set_visible(false);
+                rt_c.spawn(async move {
+                    if let Some(s) = srv_c.lock().await.take() {
+                        s.stop().await;
+                    }
+                    let _ = tx_c.send(UiEvent::ShutdownComplete);
+                });
+                glib::Propagation::Stop
+            }
+            Some((None, _)) => {
+                // Listener is mid-startup; `ServerState` handler will tear it down once ready.
+                win.set_visible(false);
+                glib::Propagation::Stop
+            }
         }
-        glib::Propagation::Proceed
     });
 
     window.present();
@@ -1928,7 +2577,7 @@ fn main() -> glib::ExitCode {
             if let Some(win) = app.active_window() {
                 win.present();
             } else {
-                build_ui(app, Vec::new(), s.clone(), lh.clone(), &q);
+                build_ui(app, Vec::new(), 0, s.clone(), lh.clone(), &q);
             }
         });
     }
@@ -1938,18 +2587,75 @@ fn main() -> glib::ExitCode {
         let lh = log_handle.clone();
         let q = queue_cb_slot.clone();
         app.connect_open(move |app, files, _| {
-            let paths: Vec<PathBuf> = files
-                .iter()
-                .filter_map(|f| f.path())
-                .filter(|p| p.is_file())
-                .collect();
+            let mut paths = Vec::new();
+            let mut non_local = 0usize;
+            for f in files {
+                if let Some(p) = f.path() {
+                    paths.push(p);
+                } else {
+                    non_local += 1;
+                }
+            }
             if let Some(cb) = q.borrow().as_ref() {
-                cb(paths);
+                cb(paths, non_local);
             } else {
-                build_ui(app, paths, s.clone(), lh.clone(), &q);
+                build_ui(app, paths, non_local, s.clone(), lh.clone(), &q);
             }
         });
     }
 
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_chars_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(truncate_chars("éééééééééééé", 10), "éééééééééé");
+        assert_eq!(truncate_chars("🚀🔥✨", 2), "🚀🔥");
+        assert_eq!(truncate_chars("abcdef", 12), "abcdef");
+    }
+
+    #[test]
+    fn clipboard_target_preserves_explicit_port_ipv6_scope_and_stored_fingerprint() {
+        let peers = vec![PeerRecord {
+            alias: "Minisforum".into(),
+            fingerprint: Some("0123456789ABCDEF".into()),
+            ip: "192.168.0.50".into(),
+            port: 53317,
+            protocol: ProtocolType::Https,
+            device_model: None,
+            pinned: true,
+            trusted: true,
+            auto_accept: true,
+            save_dir: None,
+            last_seen_unix: 0,
+        }];
+
+        // Explicit port on known IP preserves explicit port AND inherits stored fingerprint.
+        let (ip, port, label, fp) = resolve_clipboard_target("192.168.0.50:54319", &peers).unwrap();
+        assert_eq!(ip, "192.168.0.50");
+        assert_eq!(port, 54319);
+        assert_eq!(label, "Minisforum");
+        assert_eq!(fp.as_deref(), Some("0123456789ABCDEF"));
+
+        // Scoped IPv6 with explicit port preserves both host and port.
+        let (ip6, port6, _, fp6) =
+            resolve_clipboard_target("[fe80::1%eth0]:54321", &peers).unwrap();
+        assert_eq!(ip6, "fe80::1%eth0");
+        assert_eq!(port6, 54321);
+        assert!(fp6.is_none());
+
+        // Alias lookup uses DEFAULT_FAST_PORT.
+        let (ip_a, port_a, label_a, fp_a) = resolve_clipboard_target("Minisforum", &peers).unwrap();
+        assert_eq!(ip_a, "192.168.0.50");
+        assert_eq!(port_a, DEFAULT_FAST_PORT);
+        assert_eq!(label_a, "Minisforum");
+        assert_eq!(fp_a.as_deref(), Some("0123456789ABCDEF"));
+
+        // Empty target rejected.
+        assert!(resolve_clipboard_target("   ", &peers).is_err());
+    }
 }

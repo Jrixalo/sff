@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -28,6 +31,8 @@ jobs:
             libpango1.0-dev \
             libcairo2-dev \
             libgraphene-1.0-dev \
+            desktop-file-utils \
+            appstream \
             clang \
             mold
 
@@ -40,10 +45,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy (SFF crates)
-        run: cargo clippy -p sff-core -p sff-cli -p sff-gui --all-targets --no-deps -- -D warnings
+        run: cargo clippy --locked -p sff-core -p sff-cli -p sff-gui --all-targets --no-deps -- -D warnings
 
-      - name: Run test suite
-        run: cargo test -p sff-core -p sff-cli -p sff-gui
+      - name: Run SFF test suite
+        run: cargo test --locked -p sff-core -p sff-cli -p sff-gui
+
+      - name: Run upstream LocalSend protocol tests
+        run: cargo test --locked -p localsend --features full --test v2_tls_pinning --test v2_server
 
       - name: Build release binaries
         run: cargo build --release --locked -p sff-cli -p sff-gui
+
+      - name: Validate desktop entry, AppStream metainfo, and scripts
+        run: |
+          desktop-file-validate packaging/io.github.jrixalo.sff.desktop
+          appstreamcli validate --no-net packaging/io.github.jrixalo.sff.metainfo.xml
+          bash -n install.sh
+          bash -n packaging/build-appimage.sh
+          bash -n packaging/build-local-release.sh
+          bash -n packaging/nautilus-send-with-sff.sh

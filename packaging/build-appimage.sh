@@ -3,6 +3,10 @@ set -euo pipefail
 
 # Build an SFF AppImage from release binaries in CARGO_TARGET_DIR (or target/release/).
 # Requires appimagetool in PATH (https://github.com/AppImage/appimagetool).
+#
+# Runtime note: This AppImage bundles the SFF binaries, desktop metadata, and icon,
+# and relies on host GTK4 (>= 4.14), libadwaita (>= 1.5), and GLib2 libraries so GPU/Wayland
+# drivers match the host system. For a fully self-contained GNOME 50 runtime, use the Flatpak.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CACHE_BASE="${XDG_CACHE_HOME:-${HOME}/.cache}"
@@ -96,5 +100,12 @@ esac
 EOF
 chmod 0755 "${APPDIR}/AppRun"
 
-ARCH="${ARCH}" appimagetool --appimage-extract-and-run "${APPDIR}" "${APPIMAGE}"
+TOOL_PATH="$(command -v appimagetool)"
+TOOL_ARGS=()
+# Only pass --appimage-extract-and-run when appimagetool itself is a Type-2 AppImage (magic "AI\x02" at offset 8).
+if [[ "$(LC_ALL=C od -An -tx1 -j8 -N3 "${TOOL_PATH}" 2>/dev/null | tr -d ' \n')" == "414902" ]]; then
+  TOOL_ARGS+=(--appimage-extract-and-run)
+fi
+
+ARCH="${ARCH}" "${TOOL_PATH}" "${TOOL_ARGS[@]}" "${APPDIR}" "${APPIMAGE}"
 echo "Built ${APPIMAGE}"

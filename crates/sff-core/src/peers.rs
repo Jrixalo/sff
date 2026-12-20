@@ -25,7 +25,7 @@ pub struct PeerRecord {
     pub last_seen_unix: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeerStore {
     #[serde(skip)]
     path: Option<PathBuf>,
@@ -116,7 +116,21 @@ pub fn resolve_scoped_ipv6_host(host: &str) -> Result<String> {
     anyhow::bail!("could not resolve IPv6 scope interface '{zone}' to a numeric index")
 }
 
+/// Validate that a peer fingerprint consists of at least 8 ASCII hex digits.
+pub fn is_valid_hex_fingerprint(fp: &str) -> bool {
+    let trimmed = fp.trim();
+    trimmed.len() >= 8 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl PeerStore {
+    /// Create an empty store bound to `data_dir/peers.json` so future saves still persist.
+    pub fn empty_at(data_dir: &Path) -> Self {
+        Self {
+            path: Some(data_dir.join("peers.json")),
+            peers: Vec::new(),
+        }
+    }
+
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join("peers.json");
         if !path.exists() {
@@ -217,6 +231,11 @@ impl PeerStore {
                 // Never silently downgrade a stored HTTPS peer to plaintext HTTP.
                 record.protocol = ProtocolType::Https;
             }
+            if record.alias == record.ip && existing.alias != existing.ip {
+                // Preserve a user-assigned or previously known friendly alias across IP changes
+                // when an update only supplies the raw IP string as the alias.
+                record.alias = existing.alias.clone();
+            }
             record.pinned = record.pinned || existing.pinned;
             record.trusted = record.trusted || existing.trusted;
             record.auto_accept = record.auto_accept || existing.auto_accept;
@@ -259,25 +278,76 @@ impl PeerStore {
         protocol: ProtocolType,
         fingerprint: Option<String>,
     ) -> Result<PeerRecord> {
-        if let Some(existing) = self.find_mut(target) {
+        self.pin_with_overrides(target, None, default_port, alias, Some(protocol), fingerprint)
+    }
+
+    /// Pin an existing peer (applying any explicit port/protocol/alias/fingerprint overrides)
+    /// or create a new pinned manual IP entry.
+    pub fn pin_with_overrides(
+        &mut self,
+        target: &str,
+        explicit_port: Option<u16>,
+        default_port: u16,
+        alias: Option<String>,
+        explicit_protocol: Option<ProtocolType>,
+        fingerprint: Option<String>,
+    ) -> Result<PeerRecord> {
+        let validated_fp = match fingerprint {
+            Some(fp) => {
+                let trimmed = fp.trim();
+                if !is_valid_hex_fingerprint(trimmed) {
+                    anyhow::bail!(
+                        "invalid SHA-256 fingerprint '{trimmed}': must be at least 8 ASCII hex digits"
+                    );
+                }
+                Some(trimmed.to_ascii_uppercase())
+            }
+            None => None,
+        };
+
+        // Check if `target` itself specifies an explicit host:port when matching an existing peer.
+        let parsed_target = parse_peer_addr(target, default_port).ok();
+        let target_lookup = parsed_target
+            .as_ref()
+            .map(|(ip, _)| ip.as_str())
+            .unwrap_or(target);
+
+        let existing_idx = self
+            .find_idx(target)
+            .or_else(|| self.find_idx(target_lookup));
+        if let Some(idx) = existing_idx {
+            let existing = &mut self.peers[idx];
             existing.pinned = true;
             if let Some(alias) = alias {
                 existing.alias = alias;
             }
-            if let Some(fp) = fingerprint {
-                existing.fingerprint = Some(fp.to_uppercase());
+            if let Some(port) = explicit_port {
+                existing.port = port;
+            } else if let Some((_, parsed_port)) = &parsed_target
+                && target.trim() != existing.ip
+                && *parsed_port != default_port
+            {
+                existing.port = *parsed_port;
+            }
+            if let Some(proto) = explicit_protocol {
+                existing.protocol = proto;
+            }
+            if let Some(fp) = validated_fp {
+                existing.fingerprint = Some(fp);
             }
             existing.last_seen_unix = now_unix();
             return Ok(existing.clone());
         }
 
-        let (ip, port) = parse_peer_addr(target, default_port)?;
+        let fallback_port = explicit_port.unwrap_or(default_port);
+        let (ip, port) = parse_peer_addr(target, fallback_port)?;
+        let final_port = explicit_port.unwrap_or(port);
         let rec = PeerRecord {
             alias: alias.unwrap_or_else(|| ip.clone()),
-            fingerprint: fingerprint.map(|f| f.to_uppercase()),
+            fingerprint: validated_fp,
             ip,
-            port,
-            protocol,
+            port: final_port,
+            protocol: explicit_protocol.unwrap_or(ProtocolType::Https),
             device_model: None,
             pinned: true,
             trusted: false,
@@ -309,9 +379,13 @@ impl PeerStore {
         let Some(existing) = self.find_mut(target) else {
             anyhow::bail!("peer '{target}' not found — discover or pin it first");
         };
-        if existing.fingerprint.is_none() {
+        if !existing
+            .fingerprint
+            .as_deref()
+            .is_some_and(is_valid_hex_fingerprint)
+        {
             anyhow::bail!(
-                "peer '{}' has no SHA-256 fingerprint; refusing to trust an unverified peer",
+                "peer '{}' has no valid SHA-256 hex fingerprint (>= 8 hex digits); refusing to trust an unverified peer",
                 existing.alias
             );
         }
@@ -403,7 +477,7 @@ impl PeerStore {
         Some(first)
     }
 
-    fn find_mut(&mut self, target: &str) -> Option<&mut PeerRecord> {
+    fn find_idx(&self, target: &str) -> Option<usize> {
         let q = target.trim();
         if q.is_empty() {
             return None;
@@ -414,7 +488,7 @@ impl PeerStore {
             .iter()
             .position(|p| p.alias.to_lowercase() == q_lower || p.ip == q)
         {
-            return Some(&mut self.peers[idx]);
+            return Some(idx);
         }
         if q_lower.len() < 8 {
             return None;
@@ -431,10 +505,15 @@ impl PeerStore {
             })
             .collect();
         if matching_indices.len() == 1 {
-            Some(&mut self.peers[matching_indices[0]])
+            Some(matching_indices[0])
         } else {
             None
         }
+    }
+
+    fn find_mut(&mut self, target: &str) -> Option<&mut PeerRecord> {
+        let idx = self.find_idx(target)?;
+        Some(&mut self.peers[idx])
     }
 }
 
@@ -715,5 +794,95 @@ mod tests {
         assert_eq!(addr, "fe80::1");
         assert!(idx.parse::<u32>().unwrap() > 0);
         assert!(resolve_scoped_ipv6_host("fe80::1%../etc").is_err());
+    }
+
+    #[test]
+    fn phase3_validates_hex_fingerprints_updates_pinned_overrides_and_preserves_alias() {
+        let mut store = PeerStore::default();
+
+        // #12: non-ASCII / short / non-hex fingerprints must be rejected.
+        assert!(
+            store
+                .pin(
+                    "192.168.0.50",
+                    53317,
+                    Some("BadFp".into()),
+                    ProtocolType::Https,
+                    Some("éééééééé".into()),
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .pin(
+                    "192.168.0.50",
+                    53317,
+                    Some("ShortFp".into()),
+                    ProtocolType::Https,
+                    Some("aabb".into()),
+                )
+                .is_err()
+        );
+
+        // #28: set_trust rejects empty or short fingerprints.
+        store.upsert(PeerRecord {
+            alias: "ShortPeer".into(),
+            fingerprint: Some("1234".into()),
+            ip: "192.168.0.51".into(),
+            port: 53317,
+            protocol: ProtocolType::Https,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+        assert!(store.set_trust("ShortPeer", true, None).is_err());
+
+        // #28: pin_with_overrides updates port and protocol on existing peer.
+        store
+            .pin_with_overrides(
+                "192.168.0.60",
+                None,
+                53317,
+                Some("Workstation".into()),
+                Some(ProtocolType::Https),
+                Some("0123456789ABCDEF".into()),
+            )
+            .unwrap();
+        let updated = store
+            .pin_with_overrides(
+                "Workstation",
+                Some(54444),
+                53317,
+                None,
+                Some(ProtocolType::Http),
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.port, 54444);
+        assert_eq!(updated.protocol, ProtocolType::Http);
+
+        // #28: IP change update with raw IP alias preserves custom alias "Workstation".
+        store.upsert_with_verification(
+            PeerRecord {
+                alias: "192.168.0.99".into(),
+                fingerprint: Some("0123456789ABCDEF".into()),
+                ip: "192.168.0.99".into(),
+                port: 54444,
+                protocol: ProtocolType::Https,
+                device_model: None,
+                pinned: false,
+                trusted: false,
+                auto_accept: false,
+                save_dir: None,
+                last_seen_unix: now_unix(),
+            },
+            true,
+        );
+        let kept = store.resolve("0123456789ABCDEF").unwrap();
+        assert_eq!(kept.alias, "Workstation");
+        assert_eq!(kept.ip, "192.168.0.99");
     }
 }

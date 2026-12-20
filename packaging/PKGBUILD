@@ -7,25 +7,32 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/Jrixalo/sff"
 license=('Apache-2.0')
 depends=('gtk4' 'libadwaita' 'glib2' 'glibc')
-makedepends=('cargo' 'pkgconf' 'git')
+makedepends=('cargo' 'rust>=1.97.1' 'pkgconf' 'git')
 optdepends=(
   'ufw: firewall rule management (CachyOS/Arch)'
   'firewalld: firewall rule management'
-  'nautilus: Send with SFF script integration'
+  'nautilus: Send with SFF script integration (enable per-user via `sff install-desktop`)'
   'dolphin: Send with SFF service menu integration'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+# Update via `updpkgsums` whenever pkgver is bumped to a new published GitHub tag.
+sha256sums=('a1908254c11856a7a5037c646e00183d744748342a7a01ccef93b1cb50510c0c')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
 
 build() {
   cd "${srcdir}/${pkgname}-${pkgver}"
   export CARGO_TARGET_DIR=target
-  cargo build --release --locked -p sff-cli -p sff-gui
+  cargo build --release --frozen -p sff-cli -p sff-gui
 }
 
 check() {
   cd "${srcdir}/${pkgname}-${pkgver}"
-  cargo test --locked -p sff-core -p sff-cli -p sff-gui
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen -p sff-core -p sff-cli -p sff-gui
 }
 
 package() {
@@ -44,8 +51,9 @@ package() {
     "${pkgdir}/usr/lib/systemd/user/sff.service"
   install -Dm0644 packaging/sff-send.desktop \
     "${pkgdir}/usr/share/kio/servicemenus/sff-send.desktop"
+  # Nautilus only loads user scripts from ~/.local/share/nautilus/scripts/ (installed by `sff install-desktop`).
   install -Dm0755 packaging/nautilus-send-with-sff.sh \
-    "${pkgdir}/usr/share/nautilus/scripts/Send with SFF"
+    "${pkgdir}/usr/share/sff/nautilus-send-with-sff.sh"
   install -Dm0644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm0644 NOTICE "${pkgdir}/usr/share/licenses/${pkgname}/NOTICE"
 }

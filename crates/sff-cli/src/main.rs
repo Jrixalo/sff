@@ -14,10 +14,10 @@ use sff_core::integrity::{ConflictPolicy, hash_file_blake3};
 use sff_core::localsend::model::discovery::ProtocolType;
 use sff_core::logging::{SffLogLayer, clear_logs, default_log_dir, read_recent_logs};
 use sff_core::net_diag::{FirewallStatus, collect_diagnostics};
-use sff_core::peers::{PeerStore, parse_peer_addr};
+use sff_core::peers::{PeerStore, is_valid_hex_fingerprint, parse_peer_addr};
 use sff_core::protocol::{
-    ReceiveServerOptions, SendOptions, discover_peers_v2, local_share_urls, send_files_v2,
-    start_receive_server, start_share_server,
+    ReceiveServerOptions, SendOptions, discover_peers_v2, local_share_urls_with_ipv6,
+    send_files_v2, start_receive_server, start_share_server,
 };
 use sff_core::resume::{
     DEFAULT_RESUME_PORT, ResumeStore, send_file_resumable, start_resume_server,
@@ -100,9 +100,9 @@ enum Commands {
         target: String,
         /// Message text to deliver.
         message: String,
-        /// `sff-v1` port on the target peer.
-        #[arg(long, default_value_t = DEFAULT_FAST_PORT)]
-        fast_port: u16,
+        /// Override `sff-v1` port on the target peer (defaults to target's explicit port or 53319).
+        #[arg(long)]
+        fast_port: Option<u16>,
         /// Optional PIN required by the receiving peer.
         #[arg(long)]
         pin: Option<String>,
@@ -118,7 +118,10 @@ enum Commands {
         /// Install both Nautilus and Dolphin actions regardless of detected desktop environment.
         #[arg(long)]
         all_de: bool,
-        /// Optional install prefix used to update Exec/ExecStart paths (defaults to ~/.local).
+        /// Skip GUI launchers, icons, and file-manager actions (install `sff.service` only).
+        #[arg(long)]
+        cli_only: bool,
+        /// Optional install prefix used to resolve `sff` and `sff-gui` paths (defaults to current exe dir or ~/.local).
         #[arg(long)]
         prefix: Option<PathBuf>,
     },
@@ -261,12 +264,14 @@ enum PeerCommands {
         target: String,
         #[arg(long)]
         alias: Option<String>,
-        #[arg(long, default_value_t = DEFAULT_PORT)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
         #[arg(long)]
         fingerprint: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "https")]
         http: bool,
+        #[arg(long, conflicts_with = "http")]
+        https: bool,
     },
     /// Remove the pin flag from a peer.
     Unpin { target: String },
@@ -314,6 +319,126 @@ fn resolve_config_dir() -> Result<PathBuf> {
 
 fn resolve_data_dir() -> Result<PathBuf> {
     data_dir().context("could not determine data directory")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn resolve_text_target(
+    target: &str,
+    explicit_fast_port: Option<u16>,
+    fingerprint: Option<String>,
+    store: &PeerStore,
+) -> Result<(String, u16, Option<String>)> {
+    if let Some(fp) = &fingerprint
+        && !is_valid_hex_fingerprint(fp)
+    {
+        anyhow::bail!(
+            "invalid --fingerprint '{fp}': must be at least 8 ASCII hex digits"
+        );
+    }
+    if let Some(peer) = store.resolve(target) {
+        return Ok((
+            peer.ip.clone(),
+            explicit_fast_port.unwrap_or(DEFAULT_FAST_PORT),
+            fingerprint.or_else(|| peer.fingerprint.clone()),
+        ));
+    }
+    let (ip, parsed_port) = parse_peer_addr(target, DEFAULT_FAST_PORT)?;
+    let port = explicit_fast_port.unwrap_or(parsed_port);
+    let resolved_fp = fingerprint.or_else(|| store.resolve(&ip).and_then(|p| p.fingerprint.clone()));
+    Ok((ip, port, resolved_fp))
+}
+
+fn escape_desktop_exec_path(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    let needs_quotes = raw
+        .chars()
+        .any(|c| matches!(c, ' ' | '\t' | '\n' | '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#' | '(' | ')' | '`'));
+    if !needs_quotes {
+        return raw;
+    }
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    escaped.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn escape_systemd_exec_path(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    if !raw.contains([' ', '\t', '"', '\\', '%']) {
+        return raw;
+    }
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    escaped.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '\\' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '%' => escaped.push_str("%%"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn resolve_install_bin_dir(prefix: Option<&std::path::Path>) -> PathBuf {
+    if let Some(pref) = prefix {
+        return pref.join("bin");
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        return parent.to_path_buf();
+    }
+    dirs::home_dir()
+        .map(|h| h.join(".local/bin"))
+        .unwrap_or_else(|| PathBuf::from("/usr/local/bin"))
+}
+
+fn render_service_file(sff_bin: &std::path::Path) -> String {
+    let template = include_str!("../../../packaging/sff.service");
+    let exec_start = format!("ExecStart={} serve", escape_systemd_exec_path(sff_bin));
+    template.replace("ExecStart=%h/.local/bin/sff serve", &exec_start)
+}
+
+fn render_main_desktop_file(sff_gui_bin: &std::path::Path) -> String {
+    let template = include_str!("../../../packaging/io.github.jrixalo.sff.desktop");
+    let exec_line = format!("Exec={} %U", escape_desktop_exec_path(sff_gui_bin));
+    template.replace("Exec=sff-gui %U", &exec_line)
+}
+
+fn render_dolphin_desktop_file(sff_gui_bin: &std::path::Path) -> String {
+    let template = include_str!("../../../packaging/sff-send.desktop");
+    let exec_line = format!("Exec={} %F", escape_desktop_exec_path(sff_gui_bin));
+    template.replace("Exec=sff-gui %F", &exec_line)
+}
+
+fn render_nautilus_script(sff_gui_bin: &std::path::Path) -> String {
+    let template = include_str!("../../../packaging/nautilus-send-with-sff.sh");
+    let quoted_bin = format!("'{}'", sff_gui_bin.display().to_string().replace('\'', "'\\''"));
+    template.replace("SFF_GUI_HINT=\"\"", &format!("SFF_GUI_HINT={quoted_bin}"))
+}
+
+fn run_best_effort(program: &str, args: &[&str]) {
+    let _ = std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 fn default_save_dir() -> PathBuf {
@@ -372,16 +497,28 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Diag { json } => {
             let report = collect_diagnostics();
+            let id_opt = resolve_config_dir()
+                .ok()
+                .and_then(|cfg| DeviceIdentity::load_or_create(&cfg, false).ok());
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                let mut val = serde_json::to_value(&report)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "alias".to_string(),
+                        serde_json::json!(id_opt.as_ref().map(|i| &i.alias)),
+                    );
+                    obj.insert(
+                        "fingerprint".to_string(),
+                        serde_json::json!(id_opt.as_ref().map(|i| &i.fingerprint)),
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
                 return Ok(());
             }
 
             println!("{SHORT_NAME} ({FULL_NAME}) — {APP_ID}");
             println!("Port: {} (resume default: {DEFAULT_RESUME_PORT})", report.port);
-            if let Ok(cfg) = resolve_config_dir()
-                && let Ok(id) = DeviceIdentity::load_or_create(&cfg, false)
-            {
+            if let Some(id) = id_opt {
                 println!("Alias: {}  SHA-256: {}", id.alias, id.fingerprint);
             }
             println!("\nLAN interfaces:");
@@ -480,8 +617,8 @@ async fn main() -> Result<()> {
                             let fp = p
                                 .fingerprint
                                 .as_deref()
-                                .map(|s| &s[..s.len().min(12)])
-                                .unwrap_or("-");
+                                .map(|s| truncate_chars(s, 12))
+                                .unwrap_or_else(|| "-".to_string());
                             let dir = p
                                 .save_dir
                                 .as_deref()
@@ -503,13 +640,23 @@ async fn main() -> Result<()> {
                     port,
                     fingerprint,
                     http,
+                    https,
                 } => {
-                    let proto = if http {
-                        ProtocolType::Http
+                    let explicit_proto = if http {
+                        Some(ProtocolType::Http)
+                    } else if https {
+                        Some(ProtocolType::Https)
                     } else {
-                        ProtocolType::Https
+                        None
                     };
-                    let rec = store.pin(&target, port, alias, proto, fingerprint)?;
+                    let rec = store.pin_with_overrides(
+                        &target,
+                        port,
+                        DEFAULT_PORT,
+                        alias,
+                        explicit_proto,
+                        fingerprint,
+                    )?;
                     store.save()?;
                     println!(
                         "Pinned {} ({}:{}, {})",
@@ -635,14 +782,8 @@ async fn main() -> Result<()> {
         } => {
             let id = DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?;
             let store = PeerStore::load(&resolve_data_dir()?)?;
-            let (ip, expected_fp) = if let Some(peer) = store.resolve(&target) {
-                (
-                    peer.ip.clone(),
-                    fingerprint.or_else(|| peer.fingerprint.clone()),
-                )
-            } else {
-                (parse_peer_addr(&target, fast_port)?.0, fingerprint)
-            };
+            let (ip, dest_port, expected_fp) =
+                resolve_text_target(&target, fast_port, fingerprint, &store)?;
             if expected_fp.is_none() && !allow_unpinned {
                 anyhow::bail!(
                     "refusing unpinned text/clipboard send to {target}: pass --fingerprint <SHA256>, pin/discover the peer first, or pass --allow-unpinned explicitly"
@@ -653,7 +794,7 @@ async fn main() -> Result<()> {
                     "Warning: sending text/clipboard over unpinned TLS (TOFU); destination identity is not verified."
                 );
             }
-            let addr = format!("{}:{fast_port}", sff_core::protocol::format_url_host(&ip));
+            let addr = format!("{}:{dest_port}", sff_core::protocol::format_url_host(&ip));
             send_text_fast(
                 &id,
                 &addr,
@@ -668,90 +809,117 @@ async fn main() -> Result<()> {
                 message.len()
             );
         }
-        Commands::InstallDesktop { all_de, prefix } => {
+        Commands::InstallDesktop {
+            all_de,
+            cli_only,
+            prefix,
+        } => {
             let data_home = dirs::data_dir().context("could not resolve XDG data directory")?;
-            let config_home = dirs::config_dir().context("could not resolve XDG config directory")?;
+            let config_home =
+                dirs::config_dir().context("could not resolve XDG config directory")?;
             let apps = data_home.join("applications");
             let icons = data_home.join("icons/hicolor/scalable/apps");
             let systemd = config_home.join("systemd/user");
 
+            let bin_dir = resolve_install_bin_dir(prefix.as_deref());
+            let sff_bin = bin_dir.join("sff");
+            let sff_gui_bin = bin_dir.join("sff-gui");
+
             let distro = detect_distro();
             let de = detect_desktop_env();
             let fms = detect_file_managers();
-            let has_nautilus = all_de || de == DesktopEnv::Gnome || fms.iter().any(|f| f == "nautilus");
-            let has_dolphin = all_de || de == DesktopEnv::Kde || fms.iter().any(|f| f == "dolphin");
+            let has_nautilus =
+                all_de || de == DesktopEnv::Gnome || fms.iter().any(|f| f == "nautilus");
+            let has_dolphin =
+                all_de || de == DesktopEnv::Kde || fms.iter().any(|f| f == "dolphin");
 
-            for d in [&apps, &icons, &systemd] {
-                std::fs::create_dir_all(d)?;
-            }
-
-            let mut desktop_content =
-                include_str!("../../../packaging/io.github.jrixalo.sff.desktop").to_string();
-            let icon_src = include_str!("../../../assets/sff-mark.svg");
-            let mut service_content = include_str!("../../../packaging/sff.service").to_string();
-
-            if let Some(pref) = &prefix {
-                let default_prefix = dirs::home_dir().map(|h| h.join(".local"));
-                if default_prefix.as_deref() != Some(pref.as_path()) {
-                    let bin_dir = pref.join("bin");
-                    service_content = service_content.replace(
-                        "%h/.local/bin/sff",
-                        &bin_dir.join("sff").display().to_string(),
-                    );
-                    desktop_content = desktop_content.replace(
-                        "Exec=sff-gui",
-                        &format!("Exec={}", bin_dir.join("sff-gui").display()),
-                    );
-                }
-            }
-
-            let desktop_dst = apps.join("io.github.jrixalo.sff.desktop");
-            let icon_dst = icons.join("io.github.jrixalo.sff.svg");
+            std::fs::create_dir_all(&systemd)?;
             let service_dst = systemd.join("sff.service");
-            std::fs::write(&desktop_dst, desktop_content)?;
-            std::fs::write(&icon_dst, icon_src)?;
-            std::fs::write(&service_dst, service_content)?;
+            std::fs::write(&service_dst, render_service_file(&sff_bin))?;
 
             println!(
                 "Detected: {} | Desktop: {} | File managers: {}",
                 distro.pretty_name,
                 de.as_str(),
-                if fms.is_empty() { "none".to_string() } else { fms.join(", ") }
+                if fms.is_empty() {
+                    "none".to_string()
+                } else {
+                    fms.join(", ")
+                }
             );
             println!("Installed user desktop integration (no sudo):");
-            println!("  {}", desktop_dst.display());
-            println!("  {}", icon_dst.display());
             println!("  {}", service_dst.display());
 
-            if has_nautilus {
-                let nautilus = data_home.join("nautilus/scripts");
-                std::fs::create_dir_all(&nautilus)?;
-                let nautilus_dst = nautilus.join("Send with SFF");
-                std::fs::write(&nautilus_dst, include_str!("../../../packaging/nautilus-send-with-sff.sh"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&nautilus_dst, std::fs::Permissions::from_mode(0o755));
+            if !cli_only {
+                std::fs::create_dir_all(&apps)?;
+                std::fs::create_dir_all(&icons)?;
+
+                let desktop_dst = apps.join("io.github.jrixalo.sff.desktop");
+                let icon_dst = icons.join("io.github.jrixalo.sff.svg");
+                std::fs::write(&desktop_dst, render_main_desktop_file(&sff_gui_bin))?;
+                std::fs::write(&icon_dst, include_str!("../../../assets/sff-mark.svg"))?;
+                println!("  {}", desktop_dst.display());
+                println!("  {}", icon_dst.display());
+
+                if has_nautilus {
+                    let nautilus = data_home.join("nautilus/scripts");
+                    std::fs::create_dir_all(&nautilus)?;
+                    let nautilus_dst = nautilus.join("Send with SFF");
+                    std::fs::write(&nautilus_dst, render_nautilus_script(&sff_gui_bin))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(
+                            &nautilus_dst,
+                            std::fs::Permissions::from_mode(0o755),
+                        )
+                        .with_context(|| {
+                            format!("failed to chmod 0755 {}", nautilus_dst.display())
+                        })?;
+                    }
+                    println!("  {}", nautilus_dst.display());
                 }
-                println!("  {}", nautilus_dst.display());
+
+                if has_dolphin {
+                    let dolphin = data_home.join("kio/servicemenus");
+                    std::fs::create_dir_all(&dolphin)?;
+                    let dolphin_dst = dolphin.join("sff-send.desktop");
+                    std::fs::write(&dolphin_dst, render_dolphin_desktop_file(&sff_gui_bin))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(
+                            &dolphin_dst,
+                            std::fs::Permissions::from_mode(0o755),
+                        )
+                        .with_context(|| {
+                            format!("failed to chmod 0755 {}", dolphin_dst.display())
+                        })?;
+                    }
+                    println!("  {}", dolphin_dst.display());
+                }
+
+                if let Some(apps_str) = apps.to_str() {
+                    run_best_effort("update-desktop-database", &[apps_str]);
+                }
+                let hicolor = data_home.join("icons/hicolor");
+                if let Some(hc_str) = hicolor.to_str() {
+                    run_best_effort("gtk-update-icon-cache", &["-q", "-t", "-f", hc_str]);
+                }
+                if de == DesktopEnv::Kde || has_dolphin {
+                    run_best_effort("kbuildsycoca6", &["--noincremental"]);
+                    run_best_effort("kbuildsycoca5", &["--noincremental"]);
+                }
+                if de == DesktopEnv::Cosmic {
+                    println!(
+                        "Note: COSMIC uses standard XDG .desktop launcher / Open With entries (installed above)."
+                    );
+                }
+            } else {
+                println!("Skipped GUI launchers and file-manager actions (--cli-only).");
             }
 
-            if has_dolphin {
-                let dolphin = data_home.join("kio/servicemenus");
-                std::fs::create_dir_all(&dolphin)?;
-                let dolphin_dst = dolphin.join("sff-send.desktop");
-                std::fs::write(&dolphin_dst, include_str!("../../../packaging/sff-send.desktop"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dolphin_dst, std::fs::Permissions::from_mode(0o755));
-                }
-                println!("  {}", dolphin_dst.display());
-            }
-
-            if de == DesktopEnv::Cosmic {
-                println!("Note: COSMIC uses standard XDG .desktop launcher / Open With entries (installed above).");
-            }
+            run_best_effort("systemctl", &["--user", "daemon-reload"]);
             println!("Enable background daemon with: systemctl --user enable --now sff.service");
         }
         Commands::Update { check, yes, json } => {
@@ -970,7 +1138,12 @@ async fn main() -> Result<()> {
                     fs.port
                 );
             }
-            for url in local_share_urls(protocol, server.port, interface.as_deref()) {
+            for url in local_share_urls_with_ipv6(
+                protocol,
+                server.port,
+                interface.as_deref(),
+                server.is_ipv6_bound(),
+            ) {
                 println!("Address:     {url}");
             }
             if server.multicast.is_some() {
@@ -985,10 +1158,11 @@ async fn main() -> Result<()> {
                     tokio::select! {
                         Some(f) = recv_rx.recv() => {
                             println!(
-                                "RECEIVED {} ({}, blake3:{})",
+                                "RECEIVED {} ({}, from {}, blake3:{})",
                                 f.path.display(),
                                 format_bytes_mb(f.bytes),
-                                &f.blake3_hex[..f.blake3_hex.len().min(16)]
+                                f.sender_alias,
+                                truncate_chars(&f.blake3_hex, 16)
                             );
                         }
                         Some(f) = res_rx_rx.recv() => {
@@ -997,7 +1171,7 @@ async fn main() -> Result<()> {
                                 format_bytes_mb(f.resumed_from),
                                 f.path.display(),
                                 format_bytes_mb(f.bytes),
-                                &f.blake3_hex[..f.blake3_hex.len().min(16)]
+                                truncate_chars(&f.blake3_hex, 16)
                             );
                         }
                         Some(evt) = fast_rx.recv() => {
@@ -1009,7 +1183,7 @@ async fn main() -> Result<()> {
                                     println!(
                                         "RECEIVED [sff-v1 {streams}x] {rel_path} ({}, blake3:{})",
                                         format_bytes_mb(bytes),
-                                        &blake3_hex[..blake3_hex.len().min(16)]
+                                        truncate_chars(&blake3_hex, 16)
                                     );
                                 }
                             }
@@ -1084,6 +1258,13 @@ async fn main() -> Result<()> {
             if http && fingerprint.is_some() {
                 anyhow::bail!(
                     "--http cannot be combined with --fingerprint (TLS pinning requires HTTPS)"
+                );
+            }
+            if let Some(fp) = &fingerprint
+                && !is_valid_hex_fingerprint(fp)
+            {
+                anyhow::bail!(
+                    "invalid --fingerprint '{fp}': must be at least 8 ASCII hex digits"
                 );
             }
 
@@ -1244,11 +1425,23 @@ async fn main() -> Result<()> {
                     "Warning: transfer used unencrypted HTTP without TLS fingerprint pinning."
                 );
             }
-            if outcome.files_sent == 0 && outcome.total_bytes == 0 {
-                println!("No files needed sending (skipped identical or declined).");
+            if outcome.files_sent == 0 {
+                if outcome.skipped_files > 0 {
+                    println!(
+                        "Skipped {} identical file(s) (0 bytes sent).",
+                        outcome.skipped_files
+                    );
+                } else {
+                    println!("No files sent (declined or empty).");
+                }
             } else {
+                let skip_note = if outcome.skipped_files > 0 {
+                    format!(" ({} skipped identical)", outcome.skipped_files)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "Sent {} file(s) ({}) via {} to {}:{} at {}",
+                    "Sent {} file(s) ({}) via {} to {}:{} at {}{skip_note}",
                     outcome.files_sent,
                     format_bytes_mb(outcome.total_bytes),
                     outcome.protocol_used.as_str(),
@@ -1260,12 +1453,14 @@ async fn main() -> Result<()> {
             if let Some(fp) = outcome.peer_fingerprint {
                 println!("Peer SHA-256: {fp}");
                 let verified = outcome.protocol_used == ProtocolType::Https;
+                let existing_alias = store
+                    .resolve(&fp)
+                    .or_else(|| store.resolve(&target))
+                    .map(|p| p.alias.clone())
+                    .unwrap_or_else(|| ip.clone());
                 store.upsert_with_verification(
                     sff_core::peers::PeerRecord {
-                        alias: store
-                            .resolve(&target)
-                            .map(|p| p.alias.clone())
-                            .unwrap_or_else(|| ip.clone()),
+                        alias: existing_alias,
                         fingerprint: Some(fp),
                         ip,
                         port: dest_port,
@@ -1285,4 +1480,76 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sff_core::peers::PeerRecord;
+
+    #[test]
+    fn truncate_chars_is_utf8_safe() {
+        assert_eq!(truncate_chars("ééééééééééééé", 12), "éééééééééééé");
+        assert_eq!(truncate_chars("αβγδεζηθικλμνξοπρ", 16), "αβγδεζηθικλμνξοπ");
+    }
+
+    #[test]
+    fn resolve_text_target_preserves_explicit_port_and_scoped_ipv6() {
+        let mut store = PeerStore::default();
+        store.upsert(PeerRecord {
+            alias: "Box".into(),
+            fingerprint: Some("0123456789ABCDEF".into()),
+            ip: "192.168.0.50".into(),
+            port: 53317,
+            protocol: ProtocolType::Https,
+            device_model: None,
+            pinned: true,
+            trusted: true,
+            auto_accept: true,
+            save_dir: None,
+            last_seen_unix: 0,
+        });
+
+        let (ip, port, fp) =
+            resolve_text_target("192.168.0.50:54319", None, None, &store).unwrap();
+        assert_eq!(ip, "192.168.0.50");
+        assert_eq!(port, 54319);
+        assert_eq!(fp.as_deref(), Some("0123456789ABCDEF"));
+
+        // Explicit --fast-port overrides target port.
+        let (_, port2, _) =
+            resolve_text_target("192.168.0.50:54319", Some(55555), None, &store).unwrap();
+        assert_eq!(port2, 55555);
+
+        // Scoped IPv6 preserves explicit port.
+        let (ip6, port6, _) =
+            resolve_text_target("[fe80::1%eth0]:54321", None, None, &store).unwrap();
+        assert_eq!(ip6, "fe80::1%eth0");
+        assert_eq!(port6, 54321);
+
+        // Non-hex fingerprint rejected.
+        assert!(resolve_text_target("Box", None, Some("éééééééé".into()), &store).is_err());
+    }
+
+    #[test]
+    fn desktop_and_service_renderers_write_full_escaped_paths() {
+        let bin = PathBuf::from("/home/user with space/.local/bin/sff-gui");
+        let cli = PathBuf::from("/home/user with space/.local/bin/sff");
+        let desktop = render_main_desktop_file(&bin);
+        assert!(desktop.contains("Exec=\"/home/user with space/.local/bin/sff-gui\" %U"));
+        let dolphin = render_dolphin_desktop_file(&bin);
+        assert!(dolphin.contains("Exec=\"/home/user with space/.local/bin/sff-gui\" %F"));
+        let service = render_service_file(&cli);
+        assert!(service.contains("ExecStart=\"/home/user with space/.local/bin/sff\" serve"));
+
+        let simple_bin = PathBuf::from("/home/alice/.local/bin/sff-gui");
+        assert!(
+            render_main_desktop_file(&simple_bin)
+                .contains("Exec=/home/alice/.local/bin/sff-gui %U")
+        );
+        assert!(
+            render_dolphin_desktop_file(&simple_bin)
+                .contains("Exec=/home/alice/.local/bin/sff-gui %F")
+        );
+    }
 }

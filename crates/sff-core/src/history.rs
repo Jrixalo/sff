@@ -1,4 +1,4 @@
-use crate::integrity::write_atomic_bytes_sync;
+use crate::integrity::{write_atomic_bytes_async, write_atomic_bytes_sync};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -34,6 +34,14 @@ pub struct HistoryStore {
 const MAX_ENTRIES: usize = 500;
 
 impl HistoryStore {
+    /// Create an empty store bound to `data_dir/history.json` so future saves still persist.
+    pub fn empty_at(data_dir: &Path) -> Self {
+        Self {
+            path: Some(data_dir.join("history.json")),
+            entries: Vec::new(),
+        }
+    }
+
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join("history.json");
         if !path.exists() {
@@ -57,6 +65,25 @@ impl HistoryStore {
         let json = serde_json::to_vec_pretty(self)?;
         write_atomic_bytes_sync(path, &json)
             .with_context(|| format!("failed to save {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Snapshot the serialized store so async callers can persist off the UI / worker thread.
+    pub fn snapshot_for_save(&self) -> Result<Option<(PathBuf, Vec<u8>)>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let json = serde_json::to_vec_pretty(self)?;
+        Ok(Some((path.clone(), json)))
+    }
+
+    /// Persist a snapshot produced by [`Self::snapshot_for_save`] without blocking async workers.
+    pub async fn persist_snapshot(snapshot: Option<(PathBuf, Vec<u8>)>) -> Result<()> {
+        if let Some((path, data)) = snapshot {
+            write_atomic_bytes_async(path.clone(), data)
+                .await
+                .with_context(|| format!("failed to save {}", path.display()))?;
+        }
         Ok(())
     }
 

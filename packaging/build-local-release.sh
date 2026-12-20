@@ -104,14 +104,18 @@ else
   log "Skipping AppImage (appimagetool missing)"
 fi
 
-# 4. Fedora RPM
+# 4. Fedora RPM (vendored offline build)
 if command -v rpmbuild >/dev/null 2>&1; then
-  log "Building Fedora RPM (sff-${VERSION})..."
+  log "Building Fedora RPM (sff-${VERSION}, offline vendored)..."
   rpm_top="$(mktemp -d -t sff-rpm.XXXXXX)"
   mkdir -p "${rpm_top}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
   git archive --format=tar.gz --prefix="sff-${VERSION}/" -o "${rpm_top}/SOURCES/v${VERSION}.tar.gz" HEAD
+  vendor_stage="$(mktemp -d -t sff-vendor.XXXXXX)"
+  cargo vendor --locked "${vendor_stage}/vendor" >/dev/null
+  tar -C "${vendor_stage}" -czf "${rpm_top}/SOURCES/sff-${VERSION}-vendor.tar.gz" vendor
+  rm -rf "${vendor_stage}"
   cp "${ROOT_DIR}/packaging/sff.spec" "${rpm_top}/SPECS/sff.spec"
-  rpm_flags=()
+  rpm_flags=(--with vendor)
   if ! rpm -q cargo rust >/dev/null 2>&1; then
     # When using rustup instead of distro rust/cargo RPMs, skip RPM dep check.
     rpm_flags+=(--nodeps)

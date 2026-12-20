@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Service
-MimeType=application/octet-stream;inode/directory;
+MimeType=all/allfiles;inode/directory;
 Actions=SendWithSFF;
 
 [Desktop Action SendWithSFF]

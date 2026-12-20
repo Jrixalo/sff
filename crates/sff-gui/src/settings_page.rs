@@ -1,5 +1,6 @@
 use gtk4::gdk;
 use gtk4::gio;
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -10,7 +11,9 @@ use sff_core::logging::{LogHandle, clear_logs, default_log_dir, read_recent_logs
 use sff_core::settings::Settings;
 use sff_core::sysinfo::collect_system_info;
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 pub fn gui_runtime_label() -> String {
@@ -33,18 +36,42 @@ fn copy_text(text: &str) {
 
 fn toast(overlay: &adw::ToastOverlay, message: &str) {
     let t = adw::Toast::new(message);
+    t.set_use_markup(false);
     t.set_timeout(3);
     overlay.add_toast(t);
 }
 
-fn persist_settings(settings: &Settings) {
-    if let Some(cfg) = config_dir() {
-        let _ = settings.save(&cfg);
-    }
+fn open_external_reaped(rt: &tokio::runtime::Runtime, arg: impl Into<OsString>) {
+    let arg = arg.into();
+    rt.spawn_blocking(move || {
+        let _ = std::process::Command::new("xdg-open").arg(arg).status();
+    });
+}
+
+fn persist_settings_async(
+    rt: &Arc<tokio::runtime::Runtime>,
+    settings: Settings,
+    overlay: &adw::ToastOverlay,
+) {
+    let Some(cfg) = config_dir() else {
+        toast(overlay, "Could not resolve config directory to save settings");
+        return;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rt.spawn_blocking(move || {
+        let _ = tx.send(settings.save(&cfg).map_err(|e| e.to_string()));
+    });
+    let ov = overlay.clone();
+    glib::MainContext::default().spawn_local(async move {
+        if let Ok(Err(err)) = rx.await {
+            toast(&ov, &format!("Failed to save settings: {err}"));
+        }
+    });
 }
 
 fn present_text_dialog(
     parent: &adw::ApplicationWindow,
+    rt: &Arc<tokio::runtime::Runtime>,
     title: &str,
     body: &str,
     overlay: &adw::ToastOverlay,
@@ -103,6 +130,7 @@ fn present_text_dialog(
         let body_save = body.to_string();
         let dlg_save = dialog.clone();
         let ov_save = overlay.clone();
+        let rt_save = rt.clone();
         save_btn.connect_clicked(move |_| {
             let chooser = gtk4::FileDialog::builder()
                 .title("Save bug report")
@@ -110,21 +138,35 @@ fn present_text_dialog(
                 .build();
             let b = body_save.clone();
             let ov2 = ov_save.clone();
+            let rt2 = rt_save.clone();
             chooser.save(Some(&dlg_save), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(path) = file.path()
                 {
-                    match std::fs::write(&path, &b) {
-                        Ok(()) => toast(&ov2, "Saved bug report"),
-                        Err(e) => toast(&ov2, &format!("Save failed: {e}")),
-                    }
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let bytes = b.clone().into_bytes();
+                    rt2.spawn_blocking(move || {
+                        let _ = tx.send(
+                            sff_core::integrity::write_atomic_bytes_sync(&path, &bytes)
+                                .map_err(|e| e.to_string()),
+                        );
+                    });
+                    let ov3 = ov2.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        match rx.await {
+                            Ok(Ok(())) => toast(&ov3, "Saved bug report"),
+                            Ok(Err(e)) => toast(&ov3, &format!("Save failed: {e}")),
+                            Err(_) => {}
+                        }
+                    });
                 }
             });
         });
 
         let issue_url = new_issue_url(&format!("Bug report (SFF {})", env!("CARGO_PKG_VERSION")));
+        let rt_issue = rt.clone();
         issue_btn.connect_clicked(move |_| {
-            let _ = std::process::Command::new("xdg-open").arg(&issue_url).spawn();
+            open_external_reaped(&rt_issue, issue_url.clone());
         });
     }
 
@@ -137,6 +179,7 @@ pub struct SettingsPageHandles {
 
 pub fn build_settings_page(
     window: &adw::ApplicationWindow,
+    rt: Arc<tokio::runtime::Runtime>,
     toast_overlay: &adw::ToastOverlay,
     settings: Rc<RefCell<Settings>>,
     log_handle: Option<LogHandle>,
@@ -160,11 +203,16 @@ pub fn build_settings_page(
     {
         let s = settings.clone();
         let cb = on_settings_changed.clone();
+        let rt_c = rt.clone();
+        let ov = toast_overlay.clone();
         notif_row.connect_active_notify(move |row| {
-            let mut g = s.borrow_mut();
-            g.desktop_notifications = row.is_active();
-            persist_settings(&g);
-            cb(&g);
+            let snapshot = {
+                let mut g = s.borrow_mut();
+                g.desktop_notifications = row.is_active();
+                cb(&g);
+                g.clone()
+            };
+            persist_settings_async(&rt_c, snapshot, &ov);
         });
     }
     tx_group.add(&notif_row);
@@ -180,6 +228,7 @@ pub fn build_settings_page(
     let ver_row = adw::ActionRow::builder()
         .title(format!("SFF {}", env!("CARGO_PKG_VERSION")))
         .subtitle(format!("Install kind: {}", kind.as_str()))
+        .use_markup(false)
         .build();
     let check_btn = gtk4::Button::with_label("Check Now");
     check_btn.add_css_class("sff-soft-btn");
@@ -198,10 +247,15 @@ pub fn build_settings_page(
         .build();
     {
         let s = settings.clone();
+        let rt_c = rt.clone();
+        let ov = toast_overlay.clone();
         auto_upd_row.connect_active_notify(move |row| {
-            let mut g = s.borrow_mut();
-            g.auto_check_updates = row.is_active();
-            persist_settings(&g);
+            let snapshot = {
+                let mut g = s.borrow_mut();
+                g.auto_check_updates = row.is_active();
+                g.clone()
+            };
+            persist_settings_async(&rt_c, snapshot, &ov);
         });
     }
     upd_group.add(&auto_upd_row);
@@ -210,6 +264,7 @@ pub fn build_settings_page(
         let skip_row = adw::ActionRow::builder()
             .title("Skipped version")
             .subtitle(skipped)
+            .use_markup(false)
             .build();
         let clear_skip_btn = gtk4::Button::with_label("Reset");
         clear_skip_btn.add_css_class("sff-soft-btn");
@@ -217,10 +272,14 @@ pub fn build_settings_page(
         let s = settings.clone();
         let ov = toast_overlay.clone();
         let sr = skip_row.clone();
+        let rt_c = rt.clone();
         clear_skip_btn.connect_clicked(move |_| {
-            let mut g = s.borrow_mut();
-            g.skipped_version = None;
-            persist_settings(&g);
+            let snapshot = {
+                let mut g = s.borrow_mut();
+                g.skipped_version = None;
+                g.clone()
+            };
+            persist_settings_async(&rt_c, snapshot, &ov);
             sr.set_subtitle("none");
             toast(&ov, "Skipped version cleared");
         });
@@ -236,47 +295,92 @@ pub fn build_settings_page(
         .build();
 
     let gui_rt = gui_runtime_label();
-    let sys = collect_system_info(Some(gui_rt.clone()), settings.borrow().redact_network_details);
-    let rows = [
-        ("Operating System", format!("{} (kernel {})", sys.distro.pretty_name, sys.kernel)),
-        ("Desktop / Session", format!("{} ({})", sys.desktop_env.as_str(), sys.session_type)),
-        (
-            "File Managers",
-            if sys.file_managers.is_empty() {
-                "none detected".to_string()
-            } else {
-                sys.file_managers.join(", ")
-            },
-        ),
-        ("CPU", format!("{} ({} threads)", sys.cpu_model, sys.cpu_threads)),
-        ("Memory", format!("{} MiB", sys.memory_total_mib)),
-        ("GUI Runtime", gui_rt.clone()),
-        ("Firewall", sys.firewall_summary()),
-    ];
-    for (title, val) in rows {
-        let r = adw::ActionRow::builder().title(title).subtitle(val).build();
-        sys_group.add(&r);
-    }
-
-    let copy_sys_row = adw::ActionRow::builder()
-        .title("Copy system summary")
-        .subtitle("Plain-text snapshot without user files")
+    let loading_row = adw::ActionRow::builder()
+        .title("Collecting system information…")
+        .subtitle("Running diagnostics off the UI thread")
+        .use_markup(false)
         .build();
-    let copy_sys_btn = gtk4::Button::with_label("Copy");
-    copy_sys_btn.add_css_class("sff-soft-btn");
-    copy_sys_btn.set_valign(gtk4::Align::Center);
+    sys_group.add(&loading_row);
     {
-        let s = settings.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let grt = gui_rt.clone();
-        let ov = toast_overlay.clone();
-        copy_sys_btn.connect_clicked(move |_| {
-            let info = collect_system_info(Some(grt.clone()), s.borrow().redact_network_details);
-            copy_text(&info.summary_text());
-            toast(&ov, "Copied system info");
+        let redact = settings.borrow().redact_network_details;
+        rt.spawn_blocking(move || {
+            let _ = tx.send(collect_system_info(Some(grt), redact));
+        });
+        let sys_grp = sys_group.clone();
+        let placeholder = loading_row.clone();
+        let grt_ui = gui_rt.clone();
+        let s_copy = settings.clone();
+        let ov_copy = toast_overlay.clone();
+        let rt_copy = rt.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(sys) = rx.await else {
+                return;
+            };
+            sys_grp.remove(&placeholder);
+            let rows = [
+                (
+                    "Operating System",
+                    format!("{} (kernel {})", sys.distro.pretty_name, sys.kernel),
+                ),
+                (
+                    "Desktop / Session",
+                    format!("{} ({})", sys.desktop_env.as_str(), sys.session_type),
+                ),
+                (
+                    "File Managers",
+                    if sys.file_managers.is_empty() {
+                        "none detected".to_string()
+                    } else {
+                        sys.file_managers.join(", ")
+                    },
+                ),
+                ("CPU", format!("{} ({} threads)", sys.cpu_model, sys.cpu_threads)),
+                ("Memory", format!("{} MiB", sys.memory_total_mib)),
+                ("GUI Runtime", grt_ui.clone()),
+                ("Firewall", sys.firewall_summary()),
+            ];
+            for (title, val) in rows {
+                let r = adw::ActionRow::builder()
+                    .title(title)
+                    .subtitle(val)
+                    .use_markup(false)
+                    .build();
+                sys_grp.add(&r);
+            }
+
+            let copy_sys_row = adw::ActionRow::builder()
+                .title("Copy system summary")
+                .subtitle("Plain-text snapshot without user files")
+                .use_markup(false)
+                .build();
+            let copy_sys_btn = gtk4::Button::with_label("Copy");
+            copy_sys_btn.add_css_class("sff-soft-btn");
+            copy_sys_btn.set_valign(gtk4::Align::Center);
+            copy_sys_btn.connect_clicked(move |btn| {
+                btn.set_sensitive(false);
+                let redact = s_copy.borrow().redact_network_details;
+                let grt = grt_ui.clone();
+                let (tx2, rx2) = tokio::sync::oneshot::channel();
+                rt_copy.spawn_blocking(move || {
+                    let info = collect_system_info(Some(grt), redact);
+                    let _ = tx2.send(info.summary_text());
+                });
+                let ov = ov_copy.clone();
+                let btn_done = btn.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    btn_done.set_sensitive(true);
+                    if let Ok(summary) = rx2.await {
+                        copy_text(&summary);
+                        toast(&ov, "Copied system info");
+                    }
+                });
+            });
+            copy_sys_row.add_suffix(&copy_sys_btn);
+            sys_grp.add(&copy_sys_row);
         });
     }
-    copy_sys_row.add_suffix(&copy_sys_btn);
-    sys_group.add(&copy_sys_row);
     page.add(&sys_group);
 
     // ---------- LOGGING & BUG REPORT (Idea 3) ----------
@@ -293,11 +397,16 @@ pub fn build_settings_page(
     {
         let s = settings.clone();
         let lh = log_handle.clone();
+        let rt_c = rt.clone();
+        let ov = toast_overlay.clone();
         log_enabled_row.connect_active_notify(move |row| {
             let active = row.is_active();
-            let mut g = s.borrow_mut();
-            g.error_logging_enabled = active;
-            persist_settings(&g);
+            let snapshot = {
+                let mut g = s.borrow_mut();
+                g.error_logging_enabled = active;
+                g.clone()
+            };
+            persist_settings_async(&rt_c, snapshot, &ov);
             if let Some(h) = &lh {
                 h.enabled.store(active, Ordering::Relaxed);
             }
@@ -313,11 +422,16 @@ pub fn build_settings_page(
     {
         let s = settings.clone();
         let lh = log_handle.clone();
+        let rt_c = rt.clone();
+        let ov = toast_overlay.clone();
         redact_net_row.connect_active_notify(move |row| {
             let active = row.is_active();
-            let mut g = s.borrow_mut();
-            g.redact_network_details = active;
-            persist_settings(&g);
+            let snapshot = {
+                let mut g = s.borrow_mut();
+                g.redact_network_details = active;
+                g.clone()
+            };
+            persist_settings_async(&rt_c, snapshot, &ov);
             if let Some(h) = &lh {
                 h.redact_network.store(active, Ordering::Relaxed);
             }
@@ -328,6 +442,7 @@ pub fn build_settings_page(
     let view_logs_row = adw::ActionRow::builder()
         .title("Diagnostic logs")
         .subtitle("Inspect or purge persisted WARN/ERROR entries")
+        .use_markup(false)
         .build();
     let view_btn = gtk4::Button::with_label("View Logs");
     view_btn.add_css_class("sff-soft-btn");
@@ -339,23 +454,53 @@ pub fn build_settings_page(
         let win = window.clone();
         let ov = toast_overlay.clone();
         let s = settings.clone();
-        view_btn.connect_clicked(move |_| {
+        let rt_c = rt.clone();
+        view_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
             let redact = s.borrow().redact_network_details;
-            let body = default_log_dir()
-                .map(|d| read_recent_logs(&d, 150, redact))
-                .filter(|lines| !lines.is_empty())
-                .map(|lines| lines.join("\n"))
-                .unwrap_or_else(|| "No WARN/ERROR entries recorded.".to_string());
-            present_text_dialog(&win, "SFF Diagnostic Logs", &body, &ov, false);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt_c.spawn_blocking(move || {
+                let body = default_log_dir()
+                    .map(|d| read_recent_logs(&d, 150, redact))
+                    .filter(|lines| !lines.is_empty())
+                    .map(|lines| lines.join("\n"))
+                    .unwrap_or_else(|| "No WARN/ERROR entries recorded.".to_string());
+                let _ = tx.send(body);
+            });
+            let win2 = win.clone();
+            let ov2 = ov.clone();
+            let rt2 = rt_c.clone();
+            let btn2 = btn.clone();
+            glib::MainContext::default().spawn_local(async move {
+                btn2.set_sensitive(true);
+                if let Ok(body) = rx.await {
+                    present_text_dialog(&win2, &rt2, "SFF Diagnostic Logs", &body, &ov2, false);
+                }
+            });
         });
     }
     {
         let ov = toast_overlay.clone();
-        clear_btn.connect_clicked(move |_| {
-            if let Some(d) = default_log_dir() {
-                let _ = clear_logs(&d);
-            }
-            toast(&ov, "Diagnostic logs cleared");
+        let rt_c = rt.clone();
+        clear_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt_c.spawn_blocking(move || {
+                let res = default_log_dir()
+                    .map(|d| clear_logs(&d).map_err(|e| e.to_string()))
+                    .unwrap_or(Ok(()));
+                let _ = tx.send(res);
+            });
+            let ov2 = ov.clone();
+            let btn2 = btn.clone();
+            glib::MainContext::default().spawn_local(async move {
+                btn2.set_sensitive(true);
+                match rx.await {
+                    Ok(Ok(())) => toast(&ov2, "Diagnostic logs cleared"),
+                    Ok(Err(err)) => toast(&ov2, &format!("Failed to clear logs: {err}")),
+                    Err(_) => {}
+                }
+            });
         });
     }
     view_logs_row.add_suffix(&view_btn);
@@ -365,6 +510,7 @@ pub fn build_settings_page(
     let bug_row = adw::ActionRow::builder()
         .title("Bug report")
         .subtitle("Preview redacted Markdown before copying or opening a GitHub issue")
+        .use_markup(false)
         .build();
     let bug_btn = gtk4::Button::with_label("Generate Report");
     bug_btn.add_css_class("suggested-action");
@@ -374,14 +520,37 @@ pub fn build_settings_page(
         let ov = toast_overlay.clone();
         let s = settings.clone();
         let grt = gui_rt;
-        bug_btn.connect_clicked(move |_| {
+        let rt_c = rt.clone();
+        bug_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
             let redact = s.borrow().redact_network_details;
-            let info = collect_system_info(Some(grt.clone()), redact);
-            let logs = default_log_dir()
-                .map(|d| read_recent_logs(&d, 80, redact))
-                .unwrap_or_default();
-            let report = generate_bug_report(&info, &logs, redact);
-            present_text_dialog(&win, "Redacted Bug Report Preview", &report, &ov, true);
+            let grt_c = grt.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt_c.spawn_blocking(move || {
+                let info = collect_system_info(Some(grt_c), redact);
+                let logs = default_log_dir()
+                    .map(|d| read_recent_logs(&d, 80, redact))
+                    .unwrap_or_default();
+                let report = generate_bug_report(&info, &logs, redact);
+                let _ = tx.send(report);
+            });
+            let win2 = win.clone();
+            let ov2 = ov.clone();
+            let rt2 = rt_c.clone();
+            let btn2 = btn.clone();
+            glib::MainContext::default().spawn_local(async move {
+                btn2.set_sensitive(true);
+                if let Ok(report) = rx.await {
+                    present_text_dialog(
+                        &win2,
+                        &rt2,
+                        "Redacted Bug Report Preview",
+                        &report,
+                        &ov2,
+                        true,
+                    );
+                }
+            });
         });
     }
     bug_row.add_suffix(&bug_btn);

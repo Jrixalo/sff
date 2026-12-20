@@ -32,6 +32,30 @@ ALL_DE=0
 ENABLE_SERVICE=0
 SHOW_DIAG=1
 UNINSTALL=0
+CLEANUP_DIR=""
+
+usage() {
+  cat <<'EOF'
+Somewhat Fucking Fast (SFF) official universal installer
+Auto-detects Fedora (including Atomic/immutable), CachyOS / Arch Linux,
+and desktop environments (GNOME, KDE Plasma, COSMIC, headless).
+
+Usage:
+  ./install.sh [options]
+  curl -fsSL https://raw.githubusercontent.com/Jrixalo/sff/main/install.sh | bash
+
+Options:
+  --prefix <dir>      Install prefix (default: "$HOME/.local")
+  --cli-only          Install only the `sff` CLI/daemon (no GTK4 deps)
+  --from-source       Skip prebuilt release check and build from source
+  --skip-deps         Do not install system packages via dnf/pacman
+  --all-de            Install both Nautilus and Dolphin file-manager actions
+  --enable-service    Enable and start `sff.service` (`systemctl --user`)
+  --no-firewall-hint  Skip running `sff diag` at the end
+  --uninstall         Remove installed binaries and user desktop integration
+  -h, --help          Show this help
+EOF
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -69,7 +93,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '3,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      usage
       exit 0
       ;;
     *)
@@ -139,6 +163,9 @@ do_uninstall() {
     "${DATA_HOME}/nautilus/scripts/Send with SFF" \
     "${DATA_HOME}/kio/servicemenus/sff-send.desktop" \
     "${DATA_HOME}/sff/install.json"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${DATA_HOME}/applications" >/dev/null 2>&1 || true
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "${DATA_HOME}/icons/hicolor" >/dev/null 2>&1 || true
   if [[ "${DETECTED_DE}" == "KDE" ]]; then
@@ -318,8 +345,8 @@ main() {
   else
     install_system_deps
     ensure_rust
-    prepare_source
     trap '[[ -n "${CLEANUP_DIR:-}" ]] && rm -rf "${CLEANUP_DIR}"' EXIT
+    prepare_source
 
     pushd "${SRC_DIR}" >/dev/null
     local target_dir
@@ -343,6 +370,9 @@ main() {
   local desktop_args=(--prefix "${PREFIX}")
   if [[ "${ALL_DE}" -eq 1 ]]; then
     desktop_args+=(--all-de)
+  fi
+  if [[ "${CLI_ONLY}" -eq 1 ]]; then
+    desktop_args+=(--cli-only)
   fi
   log "Installing desktop integration for ${DETECTED_DE}..."
   "${BIN_DIR}/sff" install-desktop "${desktop_args[@]}"

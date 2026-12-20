@@ -169,8 +169,7 @@ progressbar progress {
 }
 
 /* Inputs & search */
-entry,
-searchentry {
+entry {
   background-color: rgba(24, 20, 18, 0.85);
   border: 1px solid rgba(245, 235, 220, 0.14);
   border-radius: 12px;
@@ -178,8 +177,7 @@ searchentry {
   padding: 4px 8px;
 }
 
-entry:focus-within,
-searchentry:focus-within {
+entry:focus-within {
   border-color: rgba(196, 92, 84, 0.72);
 }
 
@@ -189,7 +187,7 @@ preferencesgroup label.title {
   color: #F4ECDE;
 }
 
-preferencesgroup description {
+preferencesgroup label.description {
   font-family: Georgia, "Iowan Old Style", "Noto Serif", serif;
   font-style: italic;
   color: #9E9283;

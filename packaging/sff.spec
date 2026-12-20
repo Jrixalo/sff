@@ -1,3 +1,5 @@
+%bcond_with vendor
+
 Name:           sff
 Version:        0.7.0
 Release:        1%{?dist}
@@ -5,6 +7,9 @@ Summary:        Somewhat Fucking Fast — native serverless LAN file transfers
 License:        Apache-2.0
 URL:            https://github.com/Jrixalo/sff
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
+%if %{with vendor}
+Source1:        sff-%{version}-vendor.tar.gz
+%endif
 
 BuildRequires:  cargo
 BuildRequires:  rust >= 1.97.1
@@ -25,11 +30,26 @@ mode, instant text/clipboard sync, and built-in firewall diagnostics.
 
 %prep
 %autosetup -n sff-%{version}
+%if %{with vendor}
+tar -xzf %{SOURCE1}
+%endif
 
 %build
 export CARGO_HOME="${PWD}/.cargo-home"
 export CARGO_TARGET_DIR=target
-cargo build --release --locked -p sff-cli -p sff-gui
+CARGO_EXTRA_ARGS=""
+if [ -d "${PWD}/vendor" ]; then
+    mkdir -p "${CARGO_HOME}"
+    cat > "${CARGO_HOME}/config.toml" <<'EOF'
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+EOF
+    CARGO_EXTRA_ARGS="--offline"
+fi
+cargo build --release --locked ${CARGO_EXTRA_ARGS} -p sff-cli -p sff-gui
 
 %install
 install -Dm0755 target/release/sff %{buildroot}%{_bindir}/sff
@@ -45,8 +65,9 @@ install -Dm0644 packaging/sff.service \
 sed -i 's|%h/.local/bin/sff|%{_bindir}/sff|g' %{buildroot}%{_userunitdir}/sff.service
 install -Dm0644 packaging/sff-send.desktop \
     %{buildroot}%{_datadir}/kio/servicemenus/sff-send.desktop
+# Nautilus only loads user scripts from ~/.local/share/nautilus/scripts/ (installed by `sff install-desktop`).
 install -Dm0755 packaging/nautilus-send-with-sff.sh \
-    %{buildroot}%{_datadir}/nautilus/scripts/Send\ with\ SFF
+    %{buildroot}%{_datadir}/sff/nautilus-send-with-sff.sh
 
 %files
 %license LICENSE NOTICE
@@ -58,7 +79,7 @@ install -Dm0755 packaging/nautilus-send-with-sff.sh \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg
 %{_userunitdir}/sff.service
 %{_datadir}/kio/servicemenus/sff-send.desktop
-"%{_datadir}/nautilus/scripts/Send with SFF"
+%{_datadir}/sff/nautilus-send-with-sff.sh
 
 %changelog
 * Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.7.0-1

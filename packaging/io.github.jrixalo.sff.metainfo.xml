@@ -18,10 +18,15 @@
       <li>Protocol v2.2 dual-stack IPv4/IPv6 with mTLS SHA-256 pinning and HTTP fallback</li>
       <li>Resumable transfers with .sff.part staging, BLAKE3 verification, and atomic commit</li>
       <li>Non-blocking conflict policies: SkipIdentical, AutoRename, and Overwrite</li>
-      <li>Optional sff-v1 fast mode with parallel chunk streams, directory batching, and clipboard sync</li>
+      <li>Experimental opt-in sff-v1 fast mode with mTLS parallel chunk streams, directory batching, and clipboard sync</li>
       <li>Built-in firewall diagnostics and smart virtual-bridge interface filtering</li>
     </ul>
   </description>
+  <branding>
+    <color type="primary" scheme_preference="light">#A8443F</color>
+    <color type="primary" scheme_preference="dark">#161311</color>
+  </branding>
+  <!-- Add <screenshots> pointing to captured PNG UI screenshots prior to Flathub submission. -->
   <launchable type="desktop-id">io.github.jrixalo.sff.desktop</launchable>
   <url type="homepage">https://github.com/Jrixalo/sff</url>
   <url type="bugtracker">https://github.com/Jrixalo/sff/issues</url>

@@ -72,7 +72,22 @@ pub fn format_url_host(host: &str) -> String {
 }
 
 /// Return reachable non-loopback share URLs matching `pin_interface` (if set).
-pub fn local_share_urls(protocol: ProtocolType, port: u16, pin_interface: Option<&str>) -> Vec<String> {
+pub fn local_share_urls(
+    protocol: ProtocolType,
+    port: u16,
+    pin_interface: Option<&str>,
+) -> Vec<String> {
+    local_share_urls_with_ipv6(protocol, port, pin_interface, true)
+}
+
+/// Like [`local_share_urls`], excluding IPv6 addresses when `include_ipv6` is `false`
+/// (for hosts where binding `[::]` failed).
+pub fn local_share_urls_with_ipv6(
+    protocol: ProtocolType,
+    port: u16,
+    pin_interface: Option<&str>,
+    include_ipv6: bool,
+) -> Vec<String> {
     let Ok(addrs) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
@@ -90,7 +105,7 @@ pub fn local_share_urls(protocol: ProtocolType, port: u16, pin_interface: Option
             continue;
         }
         if let IpAddr::V6(v6) = iface.ip()
-            && v6.is_unicast_link_local()
+            && (!include_ipv6 || v6.is_unicast_link_local())
         {
             continue;
         }
@@ -379,6 +394,8 @@ pub struct SendOutcome {
     pub protocol_used: ProtocolType,
     pub peer_fingerprint: Option<String>,
     pub files_sent: usize,
+    pub skipped_files: usize,
+    pub sent_paths: Vec<PathBuf>,
     pub total_bytes: u64,
     pub average_bps: f64,
 }
@@ -409,11 +426,9 @@ pub async fn send_files_v2(
 
     let mut files_map = HashMap::new();
     let mut path_by_id = HashMap::new();
-    let mut total_bytes = 0u64;
     for path in paths {
         let id = uuid::Uuid::new_v4().to_string();
         let dto = build_file_dto(id.clone(), path).await?;
-        total_bytes += dto.size;
         path_by_id.insert(id.clone(), path.clone());
         files_map.insert(id, dto);
     }
@@ -515,19 +530,31 @@ pub async fn send_files_v2(
             protocol_used: chosen_proto,
             peer_fingerprint: peer_fp,
             files_sent: 0,
+            skipped_files: paths.len(),
+            sent_paths: Vec::new(),
             total_bytes: 0,
             average_bps: 0.0,
         });
     }
 
     let prep_resp = prep.response.unwrap();
+    let offered_count = files_map.len();
+    // Measure progress and ETA strictly over the accepted files (excluding SkipIdentical files).
+    let accepted_total_bytes: u64 = prep_resp
+        .files
+        .keys()
+        .filter_map(|id| files_map.get(id))
+        .map(|f| f.size)
+        .sum();
     let stats = Arc::new(StdMutex::new(TransferStats::new(
-        total_bytes,
+        accepted_total_bytes,
         opts.interface.clone(),
     )));
+    let last_emit = Arc::new(StdMutex::new(None::<std::time::Instant>));
     let on_progress = Arc::new(on_progress);
     let mut completed_bytes = 0u64;
     let mut files_sent = 0usize;
+    let mut sent_paths = Vec::with_capacity(prep_resp.files.len());
 
     let ls_client = LsHttpClient::V2(client);
     for (file_id, token) in prep_resp.files {
@@ -536,6 +563,7 @@ pub async fn send_files_v2(
         };
         let file_size = files_map.get(&file_id).map(|f| f.size).unwrap_or(0);
         let stats_cb = stats.clone();
+        let last_emit_cb = last_emit.clone();
         let prog_cb = on_progress.clone();
         let base_done = completed_bytes;
         ls_client
@@ -549,25 +577,51 @@ pub async fn send_files_v2(
                 &token,
                 FileContent::Path(path.clone()),
                 move |sent| {
-                    let overall = base_done + sent;
-                    let mut st = stats_cb.lock().unwrap();
-                    st.record(overall);
-                    let snap = st.snapshot();
-                    prog_cb(overall, snap.bytes_total, snap.instant_bps, snap.eta_seconds);
+                    let overall = base_done.saturating_add(sent);
+                    let snap = {
+                        let mut st = stats_cb.lock().unwrap();
+                        st.record(overall);
+                        st.snapshot()
+                    };
+                    let should_emit = {
+                        let mut guard = last_emit_cb.lock().unwrap();
+                        let now = std::time::Instant::now();
+                        if overall >= snap.bytes_total
+                            || guard
+                                .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(50))
+                        {
+                            *guard = Some(now);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_emit {
+                        prog_cb(overall, snap.bytes_total, snap.instant_bps, snap.eta_seconds);
+                    }
                 },
                 cancel.clone(),
             )
             .await
             .with_context(|| format!("upload failed for {}", path.display()))?;
-        completed_bytes += file_size;
+        completed_bytes = completed_bytes.saturating_add(file_size);
         files_sent += 1;
+        sent_paths.push(path.clone());
     }
 
     let final_snap = stats.lock().unwrap().snapshot();
+    on_progress(
+        completed_bytes,
+        accepted_total_bytes,
+        final_snap.average_bps,
+        Some(0.0),
+    );
     Ok(SendOutcome {
         protocol_used: chosen_proto,
         peer_fingerprint: peer_fp,
         files_sent,
+        skipped_files: offered_count.saturating_sub(files_sent),
+        sent_paths,
         total_bytes: completed_bytes,
         average_bps: final_snap.average_bps,
     })
@@ -587,9 +641,11 @@ pub struct ReceiveServerOptions {
 #[derive(Debug, Clone)]
 pub struct ReceivedFile {
     pub session_id: String,
+    pub sender_alias: String,
     pub file_name: String,
     pub path: PathBuf,
     pub bytes: u64,
+    pub average_bps: f64,
     pub blake3_hex: String,
 }
 
@@ -601,9 +657,20 @@ pub struct RunningReceiveServer {
     stop_http_tx: Option<oneshot::Sender<()>>,
     stop_mc_tx: Option<oneshot::Sender<()>>,
     event_task: Option<tokio::task::JoinHandle<()>>,
+    failure_rx: Option<oneshot::Receiver<String>>,
 }
 
 impl RunningReceiveServer {
+    /// Whether the IPv6 wildcard listener bound successfully.
+    pub fn is_ipv6_bound(&self) -> bool {
+        self.handle.is_ipv6_bound()
+    }
+
+    /// Take the one-shot receiver notified if the underlying HTTP/HTTPS listener fails.
+    pub fn take_failure_rx(&mut self) -> Option<oneshot::Receiver<String>> {
+        self.failure_rx.take()
+    }
+
     pub async fn stop(mut self) {
         if let Some(tx) = self.stop_mc_tx.take() {
             let _ = tx.send(());
@@ -765,7 +832,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
                                 &ip_str,
                                 message.port,
                                 message.protocol,
-                                true,
+                                false,
                                 Duration::from_secs(3),
                                 bound_port,
                             )
@@ -802,9 +869,13 @@ pub async fn start_receive_server_with_approval_and_timeout(
     let conflict_policy = opts.conflict_policy;
     let iface_label = opts.pin_interface.clone();
     let server_protocol = opts.protocol;
+    let (failure_tx, failure_rx) = oneshot::channel::<String>();
 
     let event_task = tokio::spawn(async move {
+        let mut failure_tx = Some(failure_tx);
         let planned_dests: Arc<Mutex<HashMap<(String, String), PathBuf>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let session_senders: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_approvals: Arc<Mutex<HashMap<String, CancellationToken>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -931,6 +1002,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
                     if !allowed {
                         if let Some(prompt_tx) = approval_tx.clone() {
                             let planned = planned_dests.clone();
+                            let senders = session_senders.clone();
                             let pending = pending_approvals.clone();
                             let dest_dir_owned = dest_dir.clone();
                             let sender_alias = info.alias.clone();
@@ -1005,6 +1077,10 @@ pub async fn start_receive_server_with_approval_and_timeout(
                                     conflict_policy,
                                 )
                                 .await;
+                                senders
+                                    .lock()
+                                    .await
+                                    .insert(session_id.clone(), sender_alias.clone());
                                 tracing::info!(
                                     "User accepted session {session_id} from {sender_alias} ({sender_ip}) -> {} (accept={}, skip_identical={skipped})",
                                     dest_dir_owned.display(),
@@ -1032,6 +1108,10 @@ pub async fn start_receive_server_with_approval_and_timeout(
                         conflict_policy,
                     )
                     .await;
+                    session_senders
+                        .lock()
+                        .await
+                        .insert(session_id.clone(), info.alias.clone());
 
                     tracing::info!(
                         "Accepting session {session_id} from {} ({ip}) -> {} (accept={}, skip_identical={skipped})",
@@ -1072,6 +1152,12 @@ pub async fn start_receive_server_with_approval_and_timeout(
                     }
 
                     let tx_out = received_tx.clone();
+                    let sender_alias = session_senders
+                        .lock()
+                        .await
+                        .get(&session_id)
+                        .cloned()
+                        .unwrap_or_else(|| "LAN peer".to_string());
                     let file_name = final_dest
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -1105,19 +1191,21 @@ pub async fn start_receive_server_with_approval_and_timeout(
                                     .await
                                     .map(|d| d.blake3_hex)
                                     .unwrap_or_default();
+                                let short_b3: String = blake3_hex.chars().take(12).collect();
                                 tracing::info!(
-                                    "Saved {} ({}, blake3={})",
+                                    "Saved {} ({}, blake3={short_b3})",
                                     final_dest.display(),
                                     snap.summary_line(),
-                                    &blake3_hex[..blake3_hex.len().min(12)]
                                 );
                                 if let Some(tx) = tx_out {
                                     let _ = tx
                                         .send(ReceivedFile {
                                             session_id,
+                                            sender_alias,
                                             file_name,
                                             path: final_dest,
                                             bytes: expected_size,
+                                            average_bps: snap.average_bps,
                                             blake3_hex,
                                         })
                                         .await;
@@ -1139,6 +1227,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
                     if let Some(cancel) = pending_approvals.lock().await.remove(&session_id) {
                         cancel.cancel();
                     }
+                    session_senders.lock().await.remove(&session_id);
                     planned_dests
                         .lock()
                         .await
@@ -1149,6 +1238,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
                     if let Some(cancel) = pending_approvals.lock().await.remove(&session_id) {
                         cancel.cancel();
                     }
+                    session_senders.lock().await.remove(&session_id);
                     planned_dests
                         .lock()
                         .await
@@ -1159,6 +1249,9 @@ pub async fn start_receive_server_with_approval_and_timeout(
                 }
                 ServerEventV2::ListenerFailed { error } => {
                     tracing::error!("Listener failed: {error}");
+                    if let Some(tx) = failure_tx.take() {
+                        let _ = tx.send(error);
+                    }
                     break;
                 }
                 _ => {}
@@ -1174,6 +1267,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
         stop_http_tx: Some(stop_http_tx),
         stop_mc_tx,
         event_task: Some(event_task),
+        failure_rx: Some(failure_rx),
     })
 }
 
@@ -1252,7 +1346,7 @@ pub async fn start_share_server(
     .await?;
 
     let bound_port = handle.port();
-    let urls = local_share_urls(protocol, bound_port, pin_interface);
+    let urls = local_share_urls_with_ipv6(protocol, bound_port, pin_interface, handle.is_ipv6_bound());
 
     let event_task = tokio::spawn(async move {
         while let Some(evt) = dl_rx.recv().await {

@@ -6,6 +6,6 @@ Comment=Somewhat Fucking Fast — serverless LAN file transfers
 Exec=sff-gui %U
 Icon=io.github.jrixalo.sff
 Terminal=false
-Categories=Network;FileTransfer;Utility;
+Categories=Network;FileTransfer;
 StartupWMClass=io.github.jrixalo.sff
 StartupNotify=true
