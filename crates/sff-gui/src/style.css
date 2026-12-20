@@ -36,7 +36,6 @@ headerbar {
   min-height: 52px;
 }
 
-/* ViewSwitcher pills */
 viewswitcher button {
   border-radius: 999px;
   padding: 5px 14px;
@@ -65,11 +64,23 @@ viewswitcher button:checked {
   background-image: linear-gradient(145deg, rgba(247, 239, 226, 0.075), rgba(184, 80, 73, 0.035));
   border: 1px solid rgba(245, 235, 220, 0.14);
   border-radius: 20px;
-  padding: 28px;
+  padding: 24px;
+}
+
+.sff-drop-zone {
+  background-color: rgba(247, 239, 226, 0.035);
+  border: 1px dashed rgba(245, 235, 220, 0.24);
+  border-radius: 16px;
+  padding: 18px;
+}
+
+.sff-drop-zone:drop(active) {
+  background-color: rgba(184, 80, 73, 0.14);
+  border-color: #C45C54;
 }
 
 .sff-wordmark {
-  font-size: 38px;
+  font-size: 34px;
   font-weight: 600;
   letter-spacing: 0.06em;
   color: #FBF4E9;
@@ -78,20 +89,20 @@ viewswitcher button:checked {
 .sff-tagline {
   font-family: Georgia, "Iowan Old Style", "Noto Serif", serif;
   font-style: italic;
-  font-size: 16px;
+  font-size: 15px;
   color: #D5C8B5;
 }
 
 .sff-editorial {
   font-family: Georgia, "Iowan Old Style", "Noto Serif", serif;
   font-style: italic;
-  font-size: 14px;
+  font-size: 13.5px;
   color: #B5A794;
 }
 
 .sff-accent-rule {
   background-color: #BD564F;
-  min-width: 28px;
+  min-width: 26px;
   min-height: 2px;
   border-radius: 2px;
 }
@@ -108,12 +119,12 @@ viewswitcher button:checked {
   color: #DDD0BC;
 }
 
-/* Capsule status pills matching assets/badge-*.svg */
+/* Capsule status pills */
 .sff-pill {
   background-color: #211C19;
   border: 1px solid #473D35;
   border-radius: 999px;
-  padding: 4px 12px;
+  padding: 3px 11px;
   font-family: monospace;
   font-size: 11px;
   color: #F3EBDD;
@@ -123,7 +134,7 @@ viewswitcher button:checked {
   background-color: rgba(168, 68, 63, 0.22);
   border: 1px solid rgba(196, 92, 84, 0.55);
   border-radius: 999px;
-  padding: 4px 12px;
+  padding: 3px 11px;
   font-family: monospace;
   font-size: 11px;
   color: #F5DAD6;
@@ -134,6 +145,42 @@ viewswitcher button:checked {
   min-width: 7px;
   min-height: 7px;
   border-radius: 999px;
+}
+
+.sff-dot-idle {
+  background-color: #6B6156;
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 999px;
+}
+
+/* Live transfer progress bar */
+progressbar trough {
+  background-color: rgba(245, 235, 220, 0.10);
+  border-radius: 999px;
+  min-height: 8px;
+}
+
+progressbar progress {
+  background-color: #BD564F;
+  background-image: linear-gradient(to right, #973B36, #CE665E);
+  border-radius: 999px;
+  min-height: 8px;
+}
+
+/* Inputs & search */
+entry,
+searchentry {
+  background-color: rgba(24, 20, 18, 0.85);
+  border: 1px solid rgba(245, 235, 220, 0.14);
+  border-radius: 12px;
+  color: #F4ECDE;
+  padding: 4px 8px;
+}
+
+entry:focus-within,
+searchentry:focus-within {
+  border-color: rgba(196, 92, 84, 0.72);
 }
 
 /* Preferences groups & boxed lists */
@@ -178,10 +225,28 @@ button.suggested-action {
   border-radius: 999px;
   color: #FAF3E8;
   font-weight: 600;
-  padding: 8px 20px;
+  padding: 7px 18px;
 }
 
 button.suggested-action:hover {
   background-color: #BC5850;
   background-image: linear-gradient(to bottom, #C86058, #A8443F);
+}
+
+button.sff-soft-btn {
+  background-color: rgba(247, 239, 226, 0.07);
+  border: 1px solid rgba(245, 235, 220, 0.14);
+  border-radius: 999px;
+  color: #EFE5D5;
+  padding: 6px 14px;
+}
+
+button.sff-soft-btn:hover {
+  background-color: rgba(247, 239, 226, 0.12);
+}
+
+toast {
+  background-color: #26201D;
+  border: 1px solid rgba(245, 235, 220, 0.18);
+  color: #F4ECDE;
 }

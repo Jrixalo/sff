@@ -2924,9 +2924,12 @@ dependencies = [
 name = "sff-gui"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "gtk4",
  "libadwaita",
  "sff-core",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
