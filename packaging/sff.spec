@@ -57,7 +57,7 @@ install -Dm0755 packaging/nautilus-send-with-sff.sh \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg
 %{_userunitdir}/sff.service
 %{_datadir}/kio/servicemenus/sff-send.desktop
-%{_datadir}/nautilus/scripts/Send with SFF
+"%{_datadir}/nautilus/scripts/Send with SFF"
 
 %changelog
 * Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.7.0-1

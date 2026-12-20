@@ -41,7 +41,20 @@ install -Dm0644 "${ROOT_DIR}/assets/sff-mark.svg" \
   "${APPDIR}/usr/share/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg"
 
 cp "${ROOT_DIR}/packaging/io.github.jrixalo.sff.desktop" "${APPDIR}/io.github.jrixalo.sff.desktop"
-cp "${ROOT_DIR}/assets/sff-mark.svg" "${APPDIR}/io.github.jrixalo.sff.svg"
+if command -v rsvg-convert >/dev/null 2>&1; then
+  rsvg-convert -w 256 -h 256 "${ROOT_DIR}/assets/sff-mark.svg" -o "${APPDIR}/io.github.jrixalo.sff.png"
+elif python3 -c "import gi; gi.require_version('GdkPixbuf','2.0')" >/dev/null 2>&1; then
+  python3 -c "
+import gi; gi.require_version('GdkPixbuf','2.0')
+from gi.repository import GdkPixbuf
+pb = GdkPixbuf.Pixbuf.new_from_file_at_scale('${ROOT_DIR}/assets/sff-mark.svg', 256, 256, True)
+pb.savev('${APPDIR}/io.github.jrixalo.sff.png', 'png', [], [])
+"
+else
+  cp "${ROOT_DIR}/assets/sff-mark.svg" "${APPDIR}/io.github.jrixalo.sff.svg"
+fi
+cp "${ROOT_DIR}/packaging/io.github.jrixalo.sff.metainfo.xml" \
+  "${APPDIR}/usr/share/metainfo/io.github.jrixalo.sff.appdata.xml"
 
 cat > "${APPDIR}/AppRun" <<'EOF'
 #!/usr/bin/env sh
