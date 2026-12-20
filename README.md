@@ -61,7 +61,7 @@ SFF ships build definitions and GitHub Actions release workflows for:
 - **Fedora RPM** — [`packaging/sff.spec`](packaging/sff.spec)
 - **AppImage** — [`packaging/build-appimage.sh`](packaging/build-appimage.sh)
 
-Tagged releases publish artifacts and `SHA256SUMS.txt` on the [Releases page](https://github.com/Jrixalo/sff/releases).
+The release workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml)) is configured to build and publish these artifacts with `SHA256SUMS.txt` on the [Releases page](https://github.com/Jrixalo/sff/releases) when triggered via `v*` tags or manual `workflow_dispatch`. *(No published GitHub Release assets exist yet; `v0.6.0` is tagged with its source archive live.)*
 
 ---
 
@@ -73,7 +73,7 @@ Tagged releases publish artifacts and `SHA256SUMS.txt` on the [Releases page](ht
    ```bash
    systemctl --user enable --now sff.service
    ```
-4. **Send files or text:** drag and drop into **Send**, pick a nearby peer (or enter an IPv4 / `[IPv6]:port` address), right-click in **Nautilus** (`Scripts → Send with SFF`) or **Dolphin** (`Send with SFF…`), or send from the terminal:
+4. **Send files or text:** drag and drop into **Send**, pick a nearby peer (or enter an IPv4 / `[IPv6]:port` address), launch from **Nautilus** (`Scripts → Send with SFF`) or **Dolphin** (`Send with SFF…`), or send from the terminal *(note: `sff-gui` does not yet pre-populate the queue from command-line file arguments — use `sff send` for direct path sending)*:
    ```bash
    sff send <peer-or-ip> ./archive.tar.zst
    sff share ./report.pdf --http     # share a browser download link — no app needed on the other device
@@ -149,7 +149,7 @@ Tagged releases publish artifacts and `SHA256SUMS.txt` on the [Releases page](ht
 | `sff install-desktop` | Install `.desktop`, SVG icon, `systemd --user` unit, Nautilus script, and Dolphin menu (no `sudo`). |
 | `sff serve [--port <53317>] [--interface <name>] [--save-dir <dir>] [--conflict <auto-rename\|skip-identical\|overwrite>] [--pin <pin>] [--http] [--no-multicast] [--yes \| -y] [--resume-port <port>] [--fast-port <port>]` | Run the dual-stack Protocol v2.2 receive daemon (`--fast-port` enables `sff-v1` fast receive). |
 | `sff share <paths...> [--port <53317>] [--interface <name>] [--pin <pin>] [--http]` | Serve files over a browser reverse-transfer download URL (`--http` avoids self-signed warnings on trusted LANs). |
-| `sff send <target> <paths...> [--port <53317>] [--interface <name>] [--pin <pin>] [--fingerprint <fp>] [--http] [--no-http-fallback] [--resume-port <port>] [--fast-port <port>] [--streams <4>]` | Send files with live `MB/s` and ETA output; add `--resume-port` for offset resume or `--fast-port` / `--streams` for `sff-v1`. |
+| `sff send <target> <paths...> [--port <53317>] [--interface <label>] [--pin <pin>] [--fingerprint <fp>] [--http] [--no-http-fallback] [--resume-port <port>] [--fast-port <port>] [--streams <4>]` | Send files with live `MB/s` and ETA output (`--interface` sets the telemetry label); add `--resume-port` for offset resume or `--fast-port` / `--streams` for `sff-v1`. |
 
 </details>
 
@@ -172,13 +172,13 @@ cargo build --release --locked -p sff-cli -p sff-gui
 
 ## Verification & Release History
 
-- **GitHub Actions CI:** Passing on Ubuntu 24.04 (`clippy --no-deps -D warnings`, full test suite, and release build on `main`).
+- **GitHub Actions CI:** 4/4 runs passing on `main` (Ubuntu 24.04: `clippy --no-deps -D warnings`, full test suite, and release build).
 - **Automated test suite (`22/22` passed):**
   - `13/13` `sff-core` unit tests (`device_cert`, `fast_mode`, `history`, `integrity` + all 3 `ConflictPolicy` modes, `net_diag`, `peers`, `protocol`, `stats`)
   - `3/3` Protocol v2.2 integration tests (`crates/sff-core/tests/protocol_v2.rs`): mTLS pinning against upstream `localsend` core, dual-stack IPv6 + HTTP fallback, browser reverse-transfer download API
   - `3/3` resumable & trust engine tests (`crates/sff-core/tests/m2_engine.rs`): simulated drop + exact `1 MiB` offset resume, `SkipIdentical` zero-byte retransfer, trusted mTLS auto-accept into custom `save_dir`
   - `3/3` `sff-v1` fast-mode tests (`crates/sff-core/tests/m4_fast_mode.rs`): 4-stream parallel transfer matching `BLAKE3`, nested directory batching, instant text delivery
-- **Platform notes:** Verified live on Fedora 45 (GNOME Wayland, `wlp194s0`, release binaries installed to `~/.local/bin`, zero-warning GUI launch, `install.sh` + `--uninstall` smoke check). The CachyOS/Arch `pacman` installer path and `PKGBUILD` are syntax-checked and ready for live testing on Arch/CachyOS. Upstream LocalSend interop has been tested against `localsend` core on the same host (not yet against a separate physical device on the LAN), and receiving `sff-v1` / clipboard text currently runs via `sff serve --fast-port`.
+- **Platform notes:** Verified live on Fedora 45 (GNOME Wayland, `wlp194s0`, release binaries installed to `~/.local/bin`, zero-warning GUI launch, `install.sh` + `--uninstall` smoke check). The CachyOS/Arch `pacman` installer path and `PKGBUILD` are syntax-checked and ready for live testing on Arch/CachyOS. Note that `sff install-desktop` currently writes directly under `~/.local/share` and `~/.config` (ignoring custom `XDG_DATA_HOME` / `XDG_CONFIG_HOME`). Upstream LocalSend interop has been tested against `localsend` core on the same host (not yet against a separate physical device on the LAN), and receiving `sff-v1` / clipboard text currently runs via `sff serve --fast-port`.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the full release history from **`v0.1.0`** through **`v0.6.0`**.
 

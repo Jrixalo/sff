@@ -1,4 +1,9 @@
 /target/
+/dist/
+/packaging/pkg/
+/packaging/src/
+/packaging/*.pkg.tar.*
+/packaging/*.tar.gz
 *.sff.part
 *.swp
 *~
