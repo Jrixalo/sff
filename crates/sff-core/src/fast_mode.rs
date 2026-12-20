@@ -12,14 +12,14 @@ use crate::integrity::{
 };
 use crate::sidecar_tls::{
     PinRateLimiter, SidecarAuthConfig, SidecarLimits, accept_sidecar_tls_with_timeout,
-    authorize_sidecar_peer_with_rate_limit, bind_dual_stack_tcp, build_sidecar_tls_acceptor,
-    connect_sidecar_tls, extract_verified_client_fingerprint,
+    authorize_sidecar_peer_with_rate_limit, bind_sidecar_tcp, build_sidecar_tls_acceptor,
+    connect_sidecar_tls, describe_sidecar_rejection, extract_verified_client_fingerprint,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -298,6 +298,7 @@ fn walk_dir(abs: &Path, rel: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<
 
 pub struct RunningFastServer {
     pub port: u16,
+    pub local_addr: SocketAddr,
     cancel: CancellationToken,
     stop_tx: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -387,9 +388,25 @@ pub async fn start_fast_server_with_limits(
     limits: SidecarLimits,
     events_tx: mpsc::Sender<FastEvent>,
 ) -> Result<RunningFastServer> {
+    start_fast_server_on(None, port, save_dir, conflict_policy, auth, limits, events_tx).await
+}
+
+/// Like [`start_fast_server_with_limits`] with an optional explicit `bind_addr` (e.g.
+/// `Some(IpAddr::V4(Ipv4Addr::LOCALHOST))` for isolated loopback-only runtime testing).
+#[allow(clippy::too_many_arguments)]
+pub async fn start_fast_server_on(
+    bind_addr: Option<IpAddr>,
+    port: u16,
+    save_dir: PathBuf,
+    conflict_policy: ConflictPolicy,
+    auth: SidecarAuthConfig,
+    limits: SidecarLimits,
+    events_tx: mpsc::Sender<FastEvent>,
+) -> Result<RunningFastServer> {
     tokio::fs::create_dir_all(&save_dir).await?;
-    let listener = bind_dual_stack_tcp(port).await?;
-    let bound_port = listener.local_addr()?.port();
+    let listener = bind_sidecar_tcp(bind_addr, port).await?;
+    let local_addr = listener.local_addr()?;
+    let bound_port = local_addr.port();
     let acceptor = build_sidecar_tls_acceptor(&auth.identity)?;
     let (stop_tx, mut stop_rx) = oneshot::channel();
     let cancel = CancellationToken::new();
@@ -478,6 +495,7 @@ pub async fn start_fast_server_with_limits(
 
     Ok(RunningFastServer {
         port: bound_port,
+        local_addr,
         cancel,
         stop_tx: Some(stop_tx),
         task: Some(task),
@@ -1083,7 +1101,7 @@ pub async fn send_text_fast(
     w.flush().await?;
     let ack = read_ack(&mut reader).await?;
     if !ack.ok {
-        anyhow::bail!("text send rejected: {}", ack.status);
+        anyhow::bail!("text send {}", describe_sidecar_rejection(&ack.status));
     }
     Ok(())
 }
@@ -1126,7 +1144,7 @@ pub async fn send_file_parallel(
         w.flush().await?;
         let ack = read_ack(&mut reader).await?;
         if !ack.ok {
-            anyhow::bail!("parallel init failed: {}", ack.status);
+            anyhow::bail!("parallel init {}", describe_sidecar_rejection(&ack.status));
         }
         if ack.status == "done" || ack.status == "skip_identical" {
             return Ok((0, 0));
@@ -1226,7 +1244,7 @@ pub async fn send_batch_fast(
 
     let init_ack = read_ack(&mut reader).await?;
     if !init_ack.ok {
-        anyhow::bail!("batch init rejected: {}", init_ack.status);
+        anyhow::bail!("batch init {}", describe_sidecar_rejection(&init_ack.status));
     }
 
     let mut files_transferred = 0usize;

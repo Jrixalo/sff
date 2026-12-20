@@ -55,32 +55,59 @@ impl ClientError {
     /// Certificate errors must never trigger a plaintext HTTP fallback.
     pub fn is_tls_cert_error(&self) -> bool {
         use std::error::Error as StdError;
+        fn is_tls_rustls_err(tls_err: &rustls::Error) -> bool {
+            matches!(
+                tls_err,
+                rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::NoCertificatesPresented
+                    | rustls::Error::AlertReceived(
+                        rustls::AlertDescription::BadCertificate
+                            | rustls::AlertDescription::UnsupportedCertificate
+                            | rustls::AlertDescription::CertificateRevoked
+                            | rustls::AlertDescription::CertificateExpired
+                            | rustls::AlertDescription::CertificateUnknown
+                            | rustls::AlertDescription::UnknownCA
+                            | rustls::AlertDescription::AccessDenied
+                            | rustls::AlertDescription::BadCertificateStatusResponse
+                            | rustls::AlertDescription::BadCertificateHashValue
+                    )
+            )
+        }
+        fn msg_indicates_tls_cert_err(msg: &str) -> bool {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("fingerprint mismatch")
+                || lower.contains("invalid peer certificate")
+                || lower.contains("server certificate is not valid")
+                || lower.contains("certificate verify failed")
+                || lower.contains("badcertificate")
+                || lower.contains("certificateunknown")
+        }
+
         let mut current: Option<&(dyn StdError + 'static)> = Some(self);
         while let Some(err) = current {
             if let Some(tls_err) = err.downcast_ref::<rustls::Error>() {
-                return matches!(
-                    tls_err,
-                    rustls::Error::InvalidCertificate(_)
-                        | rustls::Error::NoCertificatesPresented
-                        | rustls::Error::AlertReceived(
-                            rustls::AlertDescription::BadCertificate
-                                | rustls::AlertDescription::UnsupportedCertificate
-                                | rustls::AlertDescription::CertificateRevoked
-                                | rustls::AlertDescription::CertificateExpired
-                                | rustls::AlertDescription::CertificateUnknown
-                                | rustls::AlertDescription::UnknownCA
-                                | rustls::AlertDescription::AccessDenied
-                                | rustls::AlertDescription::BadCertificateStatusResponse
-                                | rustls::AlertDescription::BadCertificateHashValue
-                        )
-                );
+                if is_tls_rustls_err(tls_err) {
+                    return true;
+                }
+            }
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                if let Some(inner) = io_err.get_ref() {
+                    if let Some(tls_err) = inner.downcast_ref::<rustls::Error>() {
+                        if is_tls_rustls_err(tls_err) {
+                            return true;
+                        }
+                    }
+                    if msg_indicates_tls_cert_err(&inner.to_string()) {
+                        return true;
+                    }
+                }
+            }
+            if msg_indicates_tls_cert_err(&err.to_string()) {
+                return true;
             }
             current = err.source();
         }
-        let msg = self.to_string().to_ascii_lowercase();
-        msg.contains("fingerprint mismatch")
-            || msg.contains("invalid peer certificate")
-            || msg.contains("server certificate is not valid")
+        false
     }
 
     /// Whether the request got no response: the connection could not be

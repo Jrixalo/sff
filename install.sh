@@ -133,7 +133,7 @@ detect_desktop() {
   elif [[ "${combined}" == *gnome* || "${combined}" == *ubuntu* ]]; then
     DETECTED_DE="GNOME"
   elif [[ "${combined}" == *kde* || "${combined}" == *plasma* ]]; then
-    DETECTED_DE="KDE"
+    DETECTED_DE="KDE Plasma"
   elif [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
     DETECTED_DE="Headless"
   else
@@ -168,7 +168,7 @@ do_uninstall() {
   fi
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${DATA_HOME}/applications" >/dev/null 2>&1 || true
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "${DATA_HOME}/icons/hicolor" >/dev/null 2>&1 || true
-  if [[ "${DETECTED_DE}" == "KDE" ]]; then
+  if [[ "${DETECTED_DE}" == "KDE Plasma" ]]; then
     command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
     command -v kbuildsycoca5 >/dev/null 2>&1 && kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
   fi
@@ -383,7 +383,7 @@ main() {
 
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${DATA_HOME}/applications" >/dev/null 2>&1 || true
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "${DATA_HOME}/icons/hicolor" >/dev/null 2>&1 || true
-  if [[ "${DETECTED_DE}" == "KDE" ]]; then
+  if [[ "${DETECTED_DE}" == "KDE Plasma" ]]; then
     command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
     command -v kbuildsycoca5 >/dev/null 2>&1 && kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
   fi

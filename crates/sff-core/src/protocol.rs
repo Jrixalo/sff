@@ -389,6 +389,62 @@ pub async fn discover_peers_v2(
     Ok(discovered)
 }
 
+/// Format a Protocol v2.2 [`ClientError`] into an actionable user-facing error message,
+/// highlighting TLS fingerprint mismatches and receiver rejections (HTTP 401/403/409/429).
+pub fn format_v2_client_error(
+    stage: &str,
+    host: &str,
+    port: u16,
+    expected_fingerprint: Option<&str>,
+    err: &ClientError,
+) -> anyhow::Error {
+    // Collect deepest cause from the error chain for actionable diagnostics.
+    let root_detail = {
+        use std::error::Error as StdError;
+        let mut last = err.to_string();
+        let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+        while let Some(src) = cur {
+            last = src.to_string();
+            cur = src.source();
+        }
+        last
+    };
+    if err.is_tls_cert_error() {
+        if let Some(fp) = expected_fingerprint {
+            return anyhow::anyhow!(
+                "TLS fingerprint mismatch for {host}:{port} during {stage} (expected pinned SHA-256 {fp}): refused without HTTP fallback; verify the peer certificate with `sff id` and re-pin if regenerated ({root_detail})"
+            );
+        }
+        return anyhow::anyhow!(
+            "TLS certificate verification failed for {host}:{port} during {stage}: {root_detail}"
+        );
+    }
+    if let ClientError::StatusCode(sc) = err {
+        return match sc.status {
+            401 => anyhow::anyhow!(
+                "receiver at {host}:{port} rejected {stage}: PIN required or incorrect (HTTP 401)"
+            ),
+            403 => anyhow::anyhow!(
+                "receiver at {host}:{port} declined or rejected {stage} (HTTP 403): peer may have declined the transfer or does not auto-accept untrusted senders"
+            ),
+            409 => anyhow::anyhow!(
+                "receiver at {host}:{port} is busy with another transfer session during {stage} (HTTP 409): retry once the active transfer finishes"
+            ),
+            429 => anyhow::anyhow!(
+                "receiver at {host}:{port} rate-limited requests during {stage} (HTTP 429): wait and retry"
+            ),
+            code => anyhow::anyhow!(
+                "receiver at {host}:{port} rejected {stage} with HTTP {code}: {err}"
+            ),
+        };
+    }
+    if stage == "connect/register" {
+        anyhow::anyhow!("could not connect to {host}:{port} ({stage}): {root_detail}")
+    } else {
+        anyhow::anyhow!("{stage} failed for {host}:{port}: {root_detail}")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SendOutcome {
     pub protocol_used: ProtocolType,
@@ -397,7 +453,10 @@ pub struct SendOutcome {
     pub skipped_files: usize,
     pub sent_paths: Vec<PathBuf>,
     pub total_bytes: u64,
+    /// Upload-only average throughput in bytes/sec (excludes pre-hashing and handshake overhead).
     pub average_bps: f64,
+    /// Full end-to-end throughput in bytes/sec (includes hashing, handshake, and upload).
+    pub end_to_end_bps: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -423,6 +482,7 @@ pub async fn send_files_v2(
     if paths.is_empty() {
         anyhow::bail!("no files provided to send");
     }
+    let overall_start = std::time::Instant::now();
 
     let mut files_map = HashMap::new();
     let mut path_by_id = HashMap::new();
@@ -488,10 +548,12 @@ pub async fn send_files_v2(
     }
 
     if let Some(err) = last_err {
-        return Err(anyhow::anyhow!(
-            "could not connect to {}:{} — {err}",
-            opts.ip,
-            opts.port
+        return Err(format_v2_client_error(
+            "connect/register",
+            &opts.ip,
+            opts.port,
+            opts.expected_fingerprint.as_deref(),
+            &err,
         ));
     }
 
@@ -523,7 +585,15 @@ pub async fn send_files_v2(
             cancel.clone(),
         )
         .await
-        .map_err(|e| anyhow::anyhow!("prepare-upload failed: {e}"))?;
+        .map_err(|e| {
+            format_v2_client_error(
+                "prepare-upload",
+                &opts.ip,
+                opts.port,
+                peer_fp.as_deref(),
+                &e,
+            )
+        })?;
 
     if prep.status_code == 204 || prep.response.is_none() {
         return Ok(SendOutcome {
@@ -534,6 +604,7 @@ pub async fn send_files_v2(
             sent_paths: Vec::new(),
             total_bytes: 0,
             average_bps: 0.0,
+            end_to_end_bps: 0.0,
         });
     }
 
@@ -603,13 +674,21 @@ pub async fn send_files_v2(
                 cancel.clone(),
             )
             .await
-            .with_context(|| format!("upload failed for {}", path.display()))?;
+            .map_err(|e| {
+                format_v2_client_error("upload", &opts.ip, opts.port, peer_fp.as_deref(), &e)
+            })?;
         completed_bytes = completed_bytes.saturating_add(file_size);
         files_sent += 1;
         sent_paths.push(path.clone());
     }
 
     let final_snap = stats.lock().unwrap().snapshot();
+    let total_elapsed = overall_start.elapsed().as_secs_f64();
+    let end_to_end_bps = if total_elapsed > 0.0 {
+        completed_bytes as f64 / total_elapsed
+    } else {
+        final_snap.average_bps
+    };
     on_progress(
         completed_bytes,
         accepted_total_bytes,
@@ -624,6 +703,7 @@ pub async fn send_files_v2(
         sent_paths,
         total_bytes: completed_bytes,
         average_bps: final_snap.average_bps,
+        end_to_end_bps,
     })
 }
 
@@ -916,9 +996,11 @@ pub async fn start_receive_server_with_approval_and_timeout(
                 )
                 .await
                 {
-                    Ok(DestinationDecision::SkipIdentical { existing, .. }) => {
+                    Ok(DestinationDecision::SkipIdentical { .. }) => {
                         skipped += 1;
-                        tracing::info!("Skipping identical file: {}", existing.display());
+                        tracing::info!(
+                            "Skipping identical file in session {session_id} (matched existing content)"
+                        );
                     }
                     Ok(DestinationDecision::WriteTo(final_dest)) => {
                         reserved.insert(final_dest.clone());
@@ -1082,8 +1164,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
                                     .await
                                     .insert(session_id.clone(), sender_alias.clone());
                                 tracing::info!(
-                                    "User accepted session {session_id} from {sender_alias} ({sender_ip}) -> {} (accept={}, skip_identical={skipped})",
-                                    dest_dir_owned.display(),
+                                    "User accepted session {session_id} from {sender_alias} ({sender_ip}) (accept={}, skip_identical={skipped})",
                                     accepted_ids.len()
                                 );
                                 let _ =
@@ -1114,9 +1195,8 @@ pub async fn start_receive_server_with_approval_and_timeout(
                         .insert(session_id.clone(), info.alias.clone());
 
                     tracing::info!(
-                        "Accepting session {session_id} from {} ({ip}) -> {} (accept={}, skip_identical={skipped})",
+                        "Accepting session {session_id} from {} ({ip}) (accept={}, skip_identical={skipped})",
                         info.alias,
-                        dest_dir.display(),
                         accepted_ids.len()
                     );
                     let _ = decision_tx.send(PrepareUploadDecisionV2::Accept(accepted_ids));
@@ -1193,8 +1273,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
                                     .unwrap_or_default();
                                 let short_b3: String = blake3_hex.chars().take(12).collect();
                                 tracing::info!(
-                                    "Saved {} ({}, blake3={short_b3})",
-                                    final_dest.display(),
+                                    "Saved received file for session {session_id} ({}, blake3={short_b3})",
                                     snap.summary_line(),
                                 );
                                 if let Some(tx) = tx_out {
@@ -1367,7 +1446,7 @@ pub async fn start_share_server(
                     ..
                 } => {
                     if let Some(path) = path_map.get(&file_id) {
-                        tracing::info!("Serving {} ({} bytes)", file.file_name, file.size);
+                        tracing::info!("Serving shared download item ({} bytes)", file.size);
                         let _ = content_tx.send(FileContent::Path(path.clone()));
                     }
                 }
@@ -1394,5 +1473,35 @@ mod tests {
         assert_eq!(format_url_host("192.168.0.41"), "192.168.0.41");
         assert_eq!(format_url_host("::1"), "[::1]");
         assert_eq!(format_url_host("[::1]"), "[::1]");
+    }
+
+    #[test]
+    fn format_v2_client_error_explains_receiver_rejections_clearly() {
+        let e401 = ClientError::StatusCode(localsend::http::StatusCodeError {
+            status: 401,
+            message: Some("invalid pin".into()),
+        });
+        let msg401 = format_v2_client_error("prepare-upload", "192.168.0.10", 53317, None, &e401)
+            .to_string();
+        assert!(msg401.contains("PIN required or incorrect"));
+        assert!(msg401.contains("HTTP 401"));
+
+        let e403 = ClientError::StatusCode(localsend::http::StatusCodeError {
+            status: 403,
+            message: Some("declined".into()),
+        });
+        let msg403 = format_v2_client_error("prepare-upload", "192.168.0.10", 53317, None, &e403)
+            .to_string();
+        assert!(msg403.contains("declined or rejected"));
+        assert!(msg403.contains("HTTP 403"));
+
+        let e409 = ClientError::StatusCode(localsend::http::StatusCodeError {
+            status: 409,
+            message: None,
+        });
+        let msg409 = format_v2_client_error("prepare-upload", "192.168.0.10", 53317, None, &e409)
+            .to_string();
+        assert!(msg409.contains("busy with another transfer session"));
+        assert!(msg409.contains("HTTP 409"));
     }
 }

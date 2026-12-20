@@ -19,7 +19,7 @@ use rustls::{
 };
 use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
-use std::net::{IpAddr, Ipv6Addr, SocketAddrV6};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -322,6 +322,42 @@ impl ServerCertVerifier for SidecarServerCertVerifier {
     }
 }
 
+/// Bind a sidecar TCP listener to an explicit IP address (e.g. `127.0.0.1` or `::1` for
+/// isolated local runtime testing), or fall back to dual-stack wildcard binding when `None`.
+pub async fn bind_sidecar_tcp(bind_addr: Option<IpAddr>, port: u16) -> Result<TcpListener> {
+    if let Some(ip) = bind_addr {
+        let addr = SocketAddr::new(ip, port);
+        return TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind sidecar TCP listener on {addr}"));
+    }
+    bind_dual_stack_tcp(port).await
+}
+
+/// Format a sidecar rejection status code into a clear, actionable message while preserving
+/// the machine-readable code.
+pub fn describe_sidecar_rejection(code: &str) -> String {
+    match code {
+        "invalid_pin" => format!("receiver rejected transfer ({code}): PIN required or incorrect"),
+        "pin_rate_limited" => {
+            format!("receiver rejected transfer ({code}): too many failed PIN attempts; wait and retry")
+        }
+        "unauthorized" => {
+            format!("receiver rejected transfer ({code}): peer is not trusted or auto-accept is disabled")
+        }
+        "transfer_in_progress" | "path_in_use" => {
+            format!("receiver rejected transfer ({code}): destination file is already being written by another transfer")
+        }
+        "file_too_large" => format!("receiver rejected transfer ({code}): file exceeds receiver size limit"),
+        "batch_too_large" => format!("receiver rejected transfer ({code}): batch exceeds receiver file count limit"),
+        "text_too_large" => format!("receiver rejected transfer ({code}): text exceeds receiver payload limit"),
+        "sha256_mismatch" | "blake3_mismatch" => {
+            format!("receiver rejected completed file ({code}): integrity checksum mismatch")
+        }
+        _ => format!("receiver rejected transfer ({code})"),
+    }
+}
+
 /// Bind a dual-stack IPv4+IPv6 TCP listener (falling back to IPv4 if IPv6 is disabled).
 pub async fn bind_dual_stack_tcp(port: u16) -> Result<TcpListener> {
     let dual = (|| -> std::io::Result<TcpListener> {
@@ -406,10 +442,21 @@ pub async fn connect_sidecar_tls(
     let _ = stream.set_nodelay(true);
     let connector = build_sidecar_tls_connector(identity, expected_fingerprint)?;
     let server_name = ServerName::try_from("sff.local").expect("valid static server name");
-    tokio::time::timeout(connect_timeout, connector.connect(server_name, stream))
-        .await
-        .with_context(|| format!("mTLS handshake timed out with sidecar at {resolved_addr}"))?
-        .with_context(|| format!("mTLS handshake failed with sidecar at {resolved_addr}"))
+    match tokio::time::timeout(connect_timeout, connector.connect(server_name, stream)).await {
+        Ok(Ok(tls)) => Ok(tls),
+        Ok(Err(err)) => {
+            let err_msg = format!("{err:#}");
+            if let Some(fp) = expected_fingerprint
+                && err_msg.to_lowercase().contains("fingerprint mismatch")
+            {
+                anyhow::bail!(
+                    "TLS fingerprint mismatch for sidecar at {resolved_addr} (expected pinned SHA-256 {fp}): verify peer identity with `sff id` and re-pin if the certificate changed ({err_msg})"
+                );
+            }
+            Err(err).with_context(|| format!("mTLS handshake failed with sidecar at {resolved_addr}"))
+        }
+        Err(_) => anyhow::bail!("mTLS handshake timed out with sidecar at {resolved_addr}"),
+    }
 }
 
 /// Extract the uppercase SHA-256 fingerprint of the mTLS-verified client certificate.

@@ -7,8 +7,8 @@ use crate::integrity::{
 use crate::peers::now_unix;
 use crate::sidecar_tls::{
     PinRateLimiter, SidecarAuthConfig, SidecarLimits, accept_sidecar_tls_with_timeout,
-    authorize_sidecar_peer_with_rate_limit, bind_dual_stack_tcp, build_sidecar_tls_acceptor,
-    connect_sidecar_tls, extract_verified_client_fingerprint,
+    authorize_sidecar_peer_with_rate_limit, bind_sidecar_tcp, build_sidecar_tls_acceptor,
+    connect_sidecar_tls, describe_sidecar_rejection, extract_verified_client_fingerprint,
 };
 use crate::stats::TransferStats;
 use anyhow::{Context, Result};
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::io::SeekFrom;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
@@ -198,7 +198,10 @@ pub struct ResumeSendResult {
     pub bytes_sent_this_attempt: u64,
     pub total_bytes: u64,
     pub skipped_identical: bool,
+    /// Upload-only average throughput in bytes/sec (streaming phase only).
     pub average_bps: f64,
+    /// End-to-end throughput in bytes/sec (pre-hash, handshake, upload, and final verification ack).
+    pub end_to_end_bps: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +215,7 @@ pub struct ResumeReceivedFile {
 
 pub struct RunningResumeServer {
     pub port: u16,
+    pub local_addr: SocketAddr,
     cancel: CancellationToken,
     stop_tx: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -262,9 +266,36 @@ pub async fn start_resume_server_with_limits(
     resume_store: Arc<Mutex<ResumeStore>>,
     on_received: tokio::sync::mpsc::Sender<ResumeReceivedFile>,
 ) -> Result<RunningResumeServer> {
+    start_resume_server_on(
+        None,
+        port,
+        save_dir,
+        conflict_policy,
+        auth,
+        limits,
+        resume_store,
+        on_received,
+    )
+    .await
+}
+
+/// Like [`start_resume_server_with_limits`] with an optional explicit `bind_addr` (e.g.
+/// `Some(IpAddr::V4(Ipv4Addr::LOCALHOST))` for isolated loopback-only runtime testing).
+#[allow(clippy::too_many_arguments)]
+pub async fn start_resume_server_on(
+    bind_addr: Option<IpAddr>,
+    port: u16,
+    save_dir: PathBuf,
+    conflict_policy: ConflictPolicy,
+    auth: SidecarAuthConfig,
+    limits: SidecarLimits,
+    resume_store: Arc<Mutex<ResumeStore>>,
+    on_received: tokio::sync::mpsc::Sender<ResumeReceivedFile>,
+) -> Result<RunningResumeServer> {
     tokio::fs::create_dir_all(&save_dir).await?;
-    let listener = bind_dual_stack_tcp(port).await?;
-    let bound_port = listener.local_addr()?.port();
+    let listener = bind_sidecar_tcp(bind_addr, port).await?;
+    let local_addr = listener.local_addr()?;
+    let bound_port = local_addr.port();
     let acceptor = build_sidecar_tls_acceptor(&auth.identity)?;
     let (stop_tx, mut stop_rx) = oneshot::channel();
     let cancel = CancellationToken::new();
@@ -344,6 +375,7 @@ pub async fn start_resume_server_with_limits(
 
     Ok(RunningResumeServer {
         port: bound_port,
+        local_addr,
         cancel,
         stop_tx: Some(stop_tx),
         task: Some(task),
@@ -492,7 +524,7 @@ async fn handle_resume_conn(
             let mut active = active_paths.lock().await;
             if active.contains(&entry.part_path) || active.contains(&entry.final_path) {
                 write_resume_ack(&mut write_half, "transfer_in_progress", 0).await?;
-                anyhow::bail!("concurrent resume rejected for {}", entry.part_path.display());
+                anyhow::bail!("concurrent resume rejected: destination already in use");
             }
             active.insert(entry.part_path.clone());
             active.insert(entry.final_path.clone());
@@ -553,7 +585,7 @@ async fn handle_resume_conn(
                         let mut active = active_paths.lock().await;
                         if active.contains(&part) || active.contains(&dest) {
                             write_resume_ack(&mut write_half, "transfer_in_progress", 0).await?;
-                            anyhow::bail!("destination path currently in use: {}", dest.display());
+                            anyhow::bail!("destination path currently in use");
                         }
                         active.insert(part.clone());
                         active.insert(dest.clone());
@@ -761,6 +793,7 @@ pub async fn send_file_resumable(
     max_bytes_this_attempt: Option<u64>,
     on_progress: impl Fn(u64, u64, f64, f64, Option<f64>),
 ) -> Result<ResumeSendResult> {
+    let overall_start = std::time::Instant::now();
     let meta = tokio::fs::metadata(path)
         .await
         .with_context(|| format!("failed to stat {}", path.display()))?;
@@ -801,11 +834,12 @@ pub async fn send_file_resumable(
                 total_bytes,
                 skipped_identical: true,
                 average_bps: 0.0,
+                end_to_end_bps: 0.0,
             });
         }
         "fresh" | "resume" => {}
         other => {
-            anyhow::bail!("resume server rejected transfer: {other}");
+            anyhow::bail!("resume {}", describe_sidecar_rejection(other));
         }
     }
     if ack.offset > total_bytes {
@@ -855,6 +889,7 @@ pub async fn send_file_resumable(
     }
 
     write_half.flush().await?;
+    let upload_snap = stats.snapshot();
 
     // Wait for server SHA-256 verification and atomic commit ack when full file was sent.
     if sent_total == total_bytes {
@@ -871,16 +906,29 @@ pub async fn send_file_resumable(
         let final_ack: ResumeFinalAck =
             serde_json::from_str(final_line.trim()).context("invalid resume final ack")?;
         if !final_ack.ok {
-            anyhow::bail!("resume server rejected completed file: {}", final_ack.status);
+            anyhow::bail!("resume {}", describe_sidecar_rejection(&final_ack.status));
         }
+        on_progress(
+            total_bytes,
+            total_bytes,
+            upload_snap.average_bps,
+            upload_snap.average_bps,
+            Some(0.0),
+        );
     }
 
-    let snap = stats.snapshot();
+    let total_elapsed = overall_start.elapsed().as_secs_f64();
+    let end_to_end_bps = if total_elapsed > 0.0 {
+        sent_this as f64 / total_elapsed
+    } else {
+        upload_snap.average_bps
+    };
     Ok(ResumeSendResult {
         resumed_from: ack.offset,
         bytes_sent_this_attempt: sent_this,
         total_bytes,
         skipped_identical: false,
-        average_bps: snap.average_bps,
+        average_bps: upload_snap.average_bps,
+        end_to_end_bps,
     })
 }

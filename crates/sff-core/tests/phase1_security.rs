@@ -132,7 +132,7 @@ async fn issue_3_pinned_https_never_downgrades_to_http_on_plaintext_or_cert_mism
     .await
     .unwrap_err();
     assert!(
-        mismatch_err.to_string().contains("could not connect"),
+        mismatch_err.to_string().contains("TLS fingerprint mismatch"),
         "expected pin mismatch error, got: {mismatch_err}"
     );
 

@@ -7,7 +7,7 @@ use sff_core::env_detect::{
 };
 use sff_core::fast_mode::{
     DEFAULT_FAST_PORT, DEFAULT_STREAMS, FastEvent, collect_entries, send_batch_fast,
-    send_file_parallel, send_text_fast, start_fast_server,
+    send_file_parallel, send_text_fast, start_fast_server_on,
 };
 use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, cache_dir, config_dir, data_dir};
 use sff_core::integrity::{ConflictPolicy, hash_file_blake3};
@@ -20,10 +20,10 @@ use sff_core::protocol::{
     send_files_v2, start_receive_server, start_share_server,
 };
 use sff_core::resume::{
-    DEFAULT_RESUME_PORT, ResumeStore, send_file_resumable, start_resume_server,
+    DEFAULT_RESUME_PORT, ResumeStore, send_file_resumable, start_resume_server_on,
 };
 use sff_core::settings::Settings;
-use sff_core::sidecar_tls::SidecarAuthConfig;
+use sff_core::sidecar_tls::{SidecarAuthConfig, SidecarLimits};
 use sff_core::stats::{format_bytes_mb, format_eta, format_speed_mbps};
 use sff_core::sysinfo::collect_system_info;
 use sff_core::updater::{
@@ -31,9 +31,10 @@ use sff_core::updater::{
     matching_cli_asset_name, upgrade_guidance,
 };
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use tracing_subscriber::prelude::*;
 
@@ -199,6 +200,9 @@ enum Commands {
         /// [Experimental, disabled by default] Enable the mTLS `sff-v1` fast mode listener (parallel streams, folder batch, instant text).
         #[arg(long)]
         fast_port: Option<u16>,
+        /// Explicit bind IP address for experimental sidecar listeners (e.g. 127.0.0.1 or ::1 for isolated local testing).
+        #[arg(long)]
+        sidecar_bind: Option<IpAddr>,
     },
     /// Share files over the Protocol v2.2 browser reverse-transfer (download) URL.
     Share {
@@ -351,8 +355,65 @@ fn resolve_text_target(
     Ok((ip, port, resolved_fp))
 }
 
+struct CliProgressThrottle {
+    interval: Duration,
+    last_emit: Option<Instant>,
+}
+
+impl CliProgressThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_emit: None,
+        }
+    }
+
+    /// Returns `true` when progress should be printed: always emits on the final update
+    /// (`done >= total`) or once at least `interval` has elapsed since the previous emit.
+    fn should_emit_at(&mut self, done: u64, total: u64, now: Instant) -> bool {
+        if done >= total
+            || self
+                .last_emit
+                .is_none_or(|prev| now.duration_since(prev) >= self.interval)
+        {
+            self.last_emit = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn validate_cli_send_paths(
+    paths: &[PathBuf],
+    fast_port: Option<u16>,
+    resume_port: Option<u16>,
+) -> Result<()> {
+    for path in paths {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("cannot read path '{}'", path.display()))?;
+        if meta.is_dir() && fast_port.is_none() {
+            if resume_port.is_some() {
+                anyhow::bail!(
+                    "'{}' is a directory; --resume-port transfers individual files. Send files individually, archive the folder first (e.g. tar), or use experimental --fast-port {DEFAULT_FAST_PORT} for recursive folder batching.",
+                    path.display()
+                );
+            }
+            anyhow::bail!(
+                "'{}' is a directory; standard Protocol v2 `sff send` transfers files individually (e.g. `sff send <target> {}/*`), or archive the folder first, or use experimental `sff send --fast-port {DEFAULT_FAST_PORT} <target> {}` for recursive folder batching.",
+                path.display(),
+                path.display(),
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn escape_desktop_exec_path(path: &std::path::Path) -> String {
-    let raw = path.display().to_string();
+    // Per the XDG Desktop Entry Specification, literal '%' must be escaped as '%%'
+    // so it is never interpreted as a field code (%f, %u, etc.).
+    let raw = path.display().to_string().replace('%', "%%");
     let needs_quotes = raw
         .chars()
         .any(|c| matches!(c, ' ' | '\t' | '\n' | '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$' | '*' | '?' | '#' | '(' | ')' | '`'));
@@ -474,10 +535,12 @@ async fn main() -> Result<()> {
         .map(|d| Settings::load(&d))
         .unwrap_or_default();
 
-    let fmt_layer = tracing_subscriber::fmt::layer().with_filter(
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-    );
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        );
     if let Some(log_dir) = default_log_dir() {
         let (file_layer, _handle) = SffLogLayer::new(
             log_dir,
@@ -517,7 +580,10 @@ async fn main() -> Result<()> {
             }
 
             println!("{SHORT_NAME} ({FULL_NAME}) — {APP_ID}");
-            println!("Port: {} (resume default: {DEFAULT_RESUME_PORT})", report.port);
+            println!(
+                "Port: {} (experimental sidecars disabled by default; opt-in --resume-port {DEFAULT_RESUME_PORT} / --fast-port {DEFAULT_FAST_PORT})",
+                report.port
+            );
             if let Some(id) = id_opt {
                 println!("Alias: {}  SHA-256: {}", id.alias, id.fingerprint);
             }
@@ -1045,7 +1111,13 @@ async fn main() -> Result<()> {
             yes,
             resume_port,
             fast_port,
+            sidecar_bind,
         } => {
+            if sidecar_bind.is_some() && resume_port.is_none() && fast_port.is_none() {
+                eprintln!(
+                    "Note: --sidecar-bind has no effect unless --resume-port or --fast-port is also enabled."
+                );
+            }
             let id = Arc::new(DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?);
             let data = resolve_data_dir()?;
             let store = Arc::new(Mutex::new(PeerStore::load(&data)?));
@@ -1086,11 +1158,13 @@ async fn main() -> Result<()> {
             let (res_rx_tx, mut res_rx_rx) = mpsc::channel(32);
             let resume_srv = if let Some(rport) = resume_port {
                 Some(
-                    start_resume_server(
+                    start_resume_server_on(
+                        sidecar_bind,
                         rport,
                         dest_dir.clone(),
                         conflict_policy,
                         sidecar_auth.clone(),
+                        SidecarLimits::default(),
                         resume_store,
                         res_rx_tx,
                     )
@@ -1103,11 +1177,13 @@ async fn main() -> Result<()> {
             let (fast_tx, mut fast_rx) = mpsc::channel(32);
             let fast_srv = if let Some(fport) = fast_port {
                 Some(
-                    start_fast_server(
+                    start_fast_server_on(
+                        sidecar_bind,
                         fport,
                         dest_dir.clone(),
                         conflict_policy,
                         sidecar_auth,
+                        SidecarLimits::default(),
                         fast_tx,
                     )
                     .await?,
@@ -1128,14 +1204,14 @@ async fn main() -> Result<()> {
             println!("Auto-accept: {yes} (trusted peers with auto_accept are always accepted)");
             if let Some(rs) = &resume_srv {
                 println!(
-                    "Resume port: {} (mTLS dual-stack offset-based resume active)",
-                    rs.port
+                    "Resume port: {} (bound {}, mTLS offset-based resume active)",
+                    rs.port, rs.local_addr
                 );
             }
             if let Some(fs) = &fast_srv {
                 println!(
-                    "Fast port:   {} (mTLS dual-stack sff-v1 parallel/batch/text active)",
-                    fs.port
+                    "Fast port:   {} (bound {}, mTLS sff-v1 parallel/batch/text active)",
+                    fs.port, fs.local_addr
                 );
             }
             for url in local_share_urls_with_ipv6(
@@ -1267,6 +1343,7 @@ async fn main() -> Result<()> {
                     "invalid --fingerprint '{fp}': must be at least 8 ASCII hex digits"
                 );
             }
+            validate_cli_send_paths(&paths, fast_port, resume_port)?;
 
             let id = DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?;
             let mut store = PeerStore::load(&resolve_data_dir()?)?;
@@ -1302,6 +1379,7 @@ async fn main() -> Result<()> {
 
             if let Some(fport) = fast_port {
                 let addr = format!("{}:{fport}", sff_core::protocol::format_url_host(&ip));
+                let fast_start = Instant::now();
                 if paths.len() == 1 && paths[0].is_file() {
                     let (bytes, used) = send_file_parallel(
                         &id,
@@ -1312,10 +1390,12 @@ async fn main() -> Result<()> {
                         streams,
                     )
                     .await?;
+                    let e2e_bps = bytes as f64 / fast_start.elapsed().as_secs_f64().max(1e-9);
                     println!(
-                        "Sent {} ({}) via mTLS sff-v1 ({used} stream(s)) to {addr}",
+                        "Sent {} ({}) via mTLS sff-v1 ({used} stream(s)) to {addr} — end-to-end: {}",
                         paths[0].display(),
-                        format_bytes_mb(bytes)
+                        format_bytes_mb(bytes),
+                        format_speed_mbps(e2e_bps)
                     );
                 } else {
                     let entries = collect_entries(&paths)?;
@@ -1328,9 +1408,11 @@ async fn main() -> Result<()> {
                         &entries,
                     )
                     .await?;
+                    let e2e_bps = total as f64 / fast_start.elapsed().as_secs_f64().max(1e-9);
                     println!(
-                        "Sent {count} file(s) ({}) batched via mTLS sff-v1 to {addr}",
-                        format_bytes_mb(total)
+                        "Sent {count} file(s) ({}) batched via mTLS sff-v1 to {addr} — end-to-end: {}",
+                        format_bytes_mb(total),
+                        format_speed_mbps(e2e_bps)
                     );
                 }
                 return Ok(());
@@ -1340,6 +1422,10 @@ async fn main() -> Result<()> {
                 let addr = format!("{}:{rport}", sff_core::protocol::format_url_host(&ip));
                 for path in &paths {
                     let iface_clone = interface.clone();
+                    let throttle = Arc::new(StdMutex::new(CliProgressThrottle::new(
+                        Duration::from_millis(100),
+                    )));
+                    let throttle_cb = throttle.clone();
                     let res = send_file_resumable(
                         &id,
                         &addr,
@@ -1349,6 +1435,13 @@ async fn main() -> Result<()> {
                         iface_clone.clone(),
                         None,
                         move |done, total, cur_bps, avg_bps, eta| {
+                            if !throttle_cb
+                                .lock()
+                                .unwrap()
+                                .should_emit_at(done, total, Instant::now())
+                            {
+                                return;
+                            }
                             let pct = if total > 0 {
                                 (done as f64 / total as f64) * 100.0
                             } else {
@@ -1366,6 +1459,7 @@ async fn main() -> Result<()> {
                                 format_speed_mbps(avg_bps),
                                 format_eta(eta)
                             );
+                            let _ = io::stderr().flush();
                         },
                     )
                     .await?;
@@ -1374,11 +1468,12 @@ async fn main() -> Result<()> {
                         println!("Skipped identical file: {}", path.display());
                     } else {
                         println!(
-                            "Sent {} over mTLS (resumed from {}, {} sent at {})",
+                            "Sent {} over mTLS (resumed from {}, {} sent — upload: {}, end-to-end: {})",
                             path.display(),
                             format_bytes_mb(res.resumed_from),
                             format_bytes_mb(res.bytes_sent_this_attempt),
-                            format_speed_mbps(res.average_bps)
+                            format_speed_mbps(res.average_bps),
+                            format_speed_mbps(res.end_to_end_bps)
                         );
                     }
                 }
@@ -1386,6 +1481,10 @@ async fn main() -> Result<()> {
             }
 
             let iface_label = interface.clone();
+            let v2_throttle = Arc::new(StdMutex::new(CliProgressThrottle::new(
+                Duration::from_millis(100),
+            )));
+            let v2_throttle_cb = v2_throttle.clone();
             let outcome = send_files_v2(
                 &id,
                 SendOptions {
@@ -1400,6 +1499,13 @@ async fn main() -> Result<()> {
                 },
                 &paths,
                 move |done, total, bps, eta| {
+                    if !v2_throttle_cb
+                        .lock()
+                        .unwrap()
+                        .should_emit_at(done, total, Instant::now())
+                    {
+                        return;
+                    }
                     let pct = if total > 0 {
                         (done as f64 / total as f64) * 100.0
                     } else {
@@ -1416,6 +1522,7 @@ async fn main() -> Result<()> {
                         format_speed_mbps(bps),
                         format_eta(eta)
                     );
+                    let _ = io::stderr().flush();
                 },
             )
             .await?;
@@ -1441,13 +1548,14 @@ async fn main() -> Result<()> {
                     String::new()
                 };
                 println!(
-                    "Sent {} file(s) ({}) via {} to {}:{} at {}{skip_note}",
+                    "Sent {} file(s) ({}) via {} to {}:{} — upload: {}, end-to-end: {}{skip_note}",
                     outcome.files_sent,
                     format_bytes_mb(outcome.total_bytes),
                     outcome.protocol_used.as_str(),
                     ip,
                     dest_port,
-                    format_speed_mbps(outcome.average_bps)
+                    format_speed_mbps(outcome.average_bps),
+                    format_speed_mbps(outcome.end_to_end_bps)
                 );
             }
             if let Some(fp) = outcome.peer_fingerprint {
@@ -1551,5 +1659,61 @@ mod tests {
             render_dolphin_desktop_file(&simple_bin)
                 .contains("Exec=/home/alice/.local/bin/sff-gui %F")
         );
+
+        // Literal '%' in desktop executable paths must be escaped as '%%' per XDG spec.
+        let pct_bin = PathBuf::from("/opt/100%fast/bin/sff-gui");
+        assert!(render_main_desktop_file(&pct_bin).contains("Exec=/opt/100%%fast/bin/sff-gui %U"));
+        let pct_space_bin = PathBuf::from("/opt/my 100% dir/bin/sff-gui");
+        assert!(
+            render_dolphin_desktop_file(&pct_space_bin)
+                .contains("Exec=\"/opt/my 100%% dir/bin/sff-gui\" %F")
+        );
+    }
+
+    #[test]
+    fn cli_progress_throttle_enforces_100ms_and_guarantees_final_update() {
+        let mut throttle = CliProgressThrottle::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+        // First update always emits.
+        assert!(throttle.should_emit_at(100, 1000, t0));
+        // Intermediate update at 50ms is throttled.
+        assert!(!throttle.should_emit_at(200, 1000, t0 + Duration::from_millis(50)));
+        // Update at 100ms emits.
+        assert!(throttle.should_emit_at(300, 1000, t0 + Duration::from_millis(100)));
+        // Final update (done == total) ALWAYS emits even 1ms after previous update.
+        assert!(throttle.should_emit_at(1000, 1000, t0 + Duration::from_millis(101)));
+    }
+
+    #[test]
+    fn validate_cli_send_paths_provides_actionable_folder_guidance() {
+        let dir = std::env::temp_dir().join(format!(
+            "sff-cli-dir-{}-{}",
+            std::process::id(),
+            sff_core::peers::now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        // Single file succeeds in all modes.
+        assert!(validate_cli_send_paths(std::slice::from_ref(&file), None, None).is_ok());
+
+        // Directory in standard Protocol v2 gives actionable guidance mentioning --fast-port.
+        let v2_err = validate_cli_send_paths(std::slice::from_ref(&dir), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(v2_err.contains("is a directory"));
+        assert!(v2_err.contains("--fast-port"));
+
+        // Directory in --resume-port gives actionable guidance.
+        let res_err = validate_cli_send_paths(std::slice::from_ref(&dir), None, Some(53318))
+            .unwrap_err()
+            .to_string();
+        assert!(res_err.contains("--resume-port"));
+
+        // Directory in --fast-port is allowed (batched recursive transfer).
+        assert!(validate_cli_send_paths(std::slice::from_ref(&dir), Some(53319), None).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
