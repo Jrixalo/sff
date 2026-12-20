@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SFF
+GenericName=LAN File Transfer
+Comment=Somewhat Fucking Fast — serverless LAN file transfers
+Exec=sff-gui %U
+Icon=io.github.jrixalo.sff
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupNotify=true

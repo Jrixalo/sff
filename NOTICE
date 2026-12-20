@@ -1,0 +1,12 @@
+Somewhat Fucking Fast (SFF)
+Copyright 2026 jrixalo
+
+This project is derived from LocalSend (https://github.com/localsend/localsend),
+licensed under the Apache License, Version 2.0. See the LICENSE file for the
+full license text.
+
+Original upstream components retained under `packages/core`, `cli`, and `server`
+have not been endorsed by the LocalSend project. SFF (`crates/sff-core`,
+`crates/sff-cli`, `crates/sff-gui`, and `packaging/`) adds Linux-first
+networking diagnostics, integrity/resumability helpers, live telemetry, and a
+native GTK4/libadwaita interface under the application ID `io.github.jrixalo.sff`.

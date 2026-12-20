@@ -1,0 +1,15 @@
+[package]
+name = "sff-gui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Native GTK4/libadwaita GUI for Somewhat Fucking Fast (SFF)"
+
+[[bin]]
+name = "sff-gui"
+path = "src/main.rs"
+
+[dependencies]
+sff-core = { path = "../sff-core" }
+gtk4 = { version = "0.11", features = ["v4_14"] }
+libadwaita = { version = "0.9", features = ["v1_5"] }

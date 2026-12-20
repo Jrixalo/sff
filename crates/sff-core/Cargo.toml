@@ -1,0 +1,18 @@
+[package]
+name = "sff-core"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Core library for Somewhat Fucking Fast (SFF), built on LocalSend's Rust core"
+
+[dependencies]
+localsend = { path = "../../packages/core", features = ["full"] }
+anyhow = "1.0"
+blake3 = "1.8"
+dirs = "6.0"
+if-addrs = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["fs", "io-util", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
