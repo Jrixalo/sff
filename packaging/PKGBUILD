@@ -1,0 +1,51 @@
+# Maintainer: Jrixalo <365232036+Jrixalo@users.noreply.github.com>
+pkgname=sff
+pkgver=0.6.0
+pkgrel=1
+pkgdesc="Somewhat Fucking Fast — native serverless LAN file transfers (GTK4/libadwaita + CLI)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Jrixalo/sff"
+license=('Apache-2.0')
+depends=('gtk4' 'libadwaita' 'glib2' 'glibc')
+makedepends=('cargo' 'pkgconf' 'git')
+optdepends=(
+  'ufw: firewall rule management (CachyOS/Arch)'
+  'firewalld: firewall rule management'
+  'nautilus: Send with SFF script integration'
+  'dolphin: Send with SFF service menu integration'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked -p sff-cli -p sff-gui
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  cargo test --locked -p sff-core -p sff-cli -p sff-gui
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm0755 target/release/sff "${pkgdir}/usr/bin/sff"
+  install -Dm0755 target/release/sff-gui "${pkgdir}/usr/bin/sff-gui"
+  install -Dm0644 packaging/io.github.jrixalo.sff.desktop \
+    "${pkgdir}/usr/share/applications/io.github.jrixalo.sff.desktop"
+  install -Dm0644 packaging/io.github.jrixalo.sff.metainfo.xml \
+    "${pkgdir}/usr/share/metainfo/io.github.jrixalo.sff.metainfo.xml"
+  install -Dm0644 assets/sff-mark.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg"
+  install -Dm0644 packaging/sff.service \
+    "${pkgdir}/usr/lib/systemd/user/sff.service"
+  sed -i 's|%h/.local/bin/sff|/usr/bin/sff|g' \
+    "${pkgdir}/usr/lib/systemd/user/sff.service"
+  install -Dm0644 packaging/sff-send.desktop \
+    "${pkgdir}/usr/share/kio/servicemenus/sff-send.desktop"
+  install -Dm0755 packaging/nautilus-send-with-sff.sh \
+    "${pkgdir}/usr/share/nautilus/scripts/Send with SFF"
+  install -Dm0644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm0644 NOTICE "${pkgdir}/usr/share/licenses/${pkgname}/NOTICE"
+}

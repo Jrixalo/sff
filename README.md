@@ -100,6 +100,27 @@
 
 ## Build & Run
 
+### Install (Fedora & CachyOS / Arch)
+
+**One-liner (works on both Fedora and CachyOS / Arch):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/Jrixalo/sff/main/install.sh | bash
+```
+
+**Or from a local clone:**
+```bash
+git clone https://github.com/Jrixalo/sff.git && cd sff && ./install.sh
+```
+
+**Native package on CachyOS / Arch (`makepkg`):**
+```bash
+git clone https://github.com/Jrixalo/sff.git && cd sff/packaging && makepkg -si
+```
+
+`install.sh` auto-detects `dnf` / `pacman`, installs build deps and user-space `rustup` if missing, builds `sff` + `sff-gui`, installs desktop/file-manager integration, and checks your firewall with `sff diag`. Useful flags: `--cli-only`, `--enable-service`, `--prefix <dir>`, `--skip-deps`, `--uninstall`.
+
+### Manual build
+
 ```bash
 # Run unit and integration tests
 cargo test -p sff-core -p sff-cli -p sff-gui
