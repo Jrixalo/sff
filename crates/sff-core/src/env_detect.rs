@@ -8,6 +8,7 @@ pub enum InstallKind {
     AppImage,
     SystemPackage,
     DevBuild,
+    Unknown,
 }
 
 impl InstallKind {
@@ -18,6 +19,7 @@ impl InstallKind {
             InstallKind::AppImage => "appimage",
             InstallKind::SystemPackage => "system package",
             InstallKind::DevBuild => "dev build",
+            InstallKind::Unknown => "unknown",
         }
     }
 
@@ -208,12 +210,37 @@ pub fn detect_file_managers() -> Vec<String> {
         .collect()
 }
 
-/// Classify how the current binary was installed (pure helper for testing).
-pub fn classify_install_kind(
+fn canonicalize_or_keep(path: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+/// Check whether an ancestor of `exe_path` looks like a Cargo target directory.
+pub fn has_cargo_target_marker(exe_path: &Path) -> bool {
+    let mut cur = exe_path.parent();
+    for _ in 0..3 {
+        let Some(dir) = cur else {
+            break;
+        };
+        if dir.join(".rustc_info.json").is_file() || dir.join("CACHEDIR.TAG").is_file() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// Detailed install-kind classifier (pure helper for deterministic testing).
+#[allow(clippy::too_many_arguments)]
+pub fn classify_install_kind_detailed(
     exe_path: &Path,
     home_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+    cargo_target_dir: Option<&Path>,
+    install_marker_prefix: Option<&Path>,
     has_flatpak_id: bool,
     has_appimage_env: bool,
+    is_debug_build: bool,
+    has_cargo_marker: bool,
 ) -> InstallKind {
     if has_flatpak_id || exe_path.starts_with("/app/") {
         return InstallKind::Flatpak;
@@ -221,12 +248,44 @@ pub fn classify_install_kind(
     if has_appimage_env {
         return InstallKind::AppImage;
     }
+    if is_debug_build {
+        return InstallKind::DevBuild;
+    }
+    if let Some(target_dir) = cargo_target_dir
+        && !target_dir.as_os_str().is_empty()
+        && exe_path.starts_with(target_dir)
+    {
+        return InstallKind::DevBuild;
+    }
+    if has_cargo_marker {
+        return InstallKind::DevBuild;
+    }
+    if let Some(cache) = cache_dir
+        && !cache.as_os_str().is_empty()
+        && exe_path.starts_with(cache)
+    {
+        return InstallKind::DevBuild;
+    }
+    if let Some(home) = home_dir
+        && exe_path.starts_with(home.join(".cache"))
+    {
+        return InstallKind::DevBuild;
+    }
     let exe_str = exe_path.to_string_lossy();
-    if exe_str.contains("/target/debug/") || exe_str.contains("/target/release/") {
+    if exe_str.contains("/target/debug/")
+        || exe_str.contains("/target/release/")
+        || exe_str.contains("/debug/deps/")
+        || exe_str.contains("/release/deps/")
+    {
         return InstallKind::DevBuild;
     }
     if let Some(home) = home_dir
         && exe_path.starts_with(home.join(".local/bin"))
+    {
+        return InstallKind::UserLocalBin;
+    }
+    if let Some(prefix) = install_marker_prefix
+        && exe_path.starts_with(prefix.join("bin"))
     {
         return InstallKind::UserLocalBin;
     }
@@ -236,15 +295,72 @@ pub fn classify_install_kind(
     {
         return InstallKind::SystemPackage;
     }
-    InstallKind::UserLocalBin
+    InstallKind::Unknown
+}
+
+/// Classify how the current binary was installed (pure helper for testing).
+pub fn classify_install_kind(
+    exe_path: &Path,
+    home_dir: Option<&Path>,
+    has_flatpak_id: bool,
+    has_appimage_env: bool,
+) -> InstallKind {
+    classify_install_kind_detailed(
+        exe_path,
+        home_dir,
+        None,
+        None,
+        None,
+        has_flatpak_id,
+        has_appimage_env,
+        false,
+        false,
+    )
 }
 
 pub fn detect_install_kind() -> InstallKind {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sff"));
-    let home = dirs::home_dir();
+    let raw_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sff"));
+    let exe = canonicalize_or_keep(raw_exe);
+    let home = dirs::home_dir().map(canonicalize_or_keep);
+    let cache = dirs::cache_dir().map(canonicalize_or_keep);
+    let cargo_target = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(canonicalize_or_keep);
+    let marker_prefix = crate::identity::data_dir()
+        .and_then(|d| InstallMarker::load(&d))
+        .filter(|m| m.install_kind == InstallKind::UserLocalBin)
+        .map(|m| canonicalize_or_keep(m.prefix));
     let has_flatpak = std::env::var_os("FLATPAK_ID").is_some();
     let has_appimage = std::env::var_os("APPIMAGE").is_some();
-    classify_install_kind(&exe, home.as_deref(), has_flatpak, has_appimage)
+    let has_marker = has_cargo_target_marker(&exe);
+    let kind = classify_install_kind_detailed(
+        &exe,
+        home.as_deref(),
+        cache.as_deref(),
+        cargo_target.as_deref(),
+        marker_prefix.as_deref(),
+        has_flatpak,
+        has_appimage,
+        cfg!(debug_assertions),
+        has_marker,
+    );
+    // Handle symlinked ~/.local/bin or custom <prefix>/bin directories (e.g., ostree /mnt mounts)
+    // without overriding DevBuild/Flatpak/AppImage classifications.
+    if kind == InstallKind::Unknown {
+        let symlinked_local_bin = home
+            .as_deref()
+            .map(|h| canonicalize_or_keep(h.join(".local/bin")))
+            .is_some_and(|dir| exe.starts_with(dir));
+        let symlinked_marker_bin = marker_prefix
+            .as_deref()
+            .map(|p| canonicalize_or_keep(p.join("bin")))
+            .is_some_and(|dir| exe.starts_with(dir));
+        if symlinked_local_bin || symlinked_marker_bin {
+            return InstallKind::UserLocalBin;
+        }
+    }
+    kind
 }
 
 #[cfg(test)]
@@ -309,5 +425,184 @@ mod tests {
             classify_install_kind(Path::new("/home/alice/Projects/sff/target/debug/sff"), Some(home), false, false),
             InstallKind::DevBuild
         );
+        assert_eq!(
+            classify_install_kind(
+                Path::new("/home/alice/.cache/sff-target/release/sff"),
+                Some(home),
+                false,
+                false,
+            ),
+            InstallKind::DevBuild
+        );
+        assert_eq!(
+            classify_install_kind(Path::new("/tmp/random-dir/sff"), Some(home), false, false),
+            InstallKind::Unknown
+        );
+        // Non-Cargo `/deps/` paths must not be misclassified as DevBuild.
+        assert_eq!(
+            classify_install_kind(Path::new("/opt/vendor/deps/sff"), Some(home), false, false),
+            InstallKind::SystemPackage
+        );
+        assert_eq!(
+            classify_install_kind(Path::new("/srv/deps/sff"), Some(home), false, false),
+            InstallKind::Unknown
+        );
+        // Cargo `{debug,release}/deps/` harnesses remain DevBuild.
+        assert_eq!(
+            classify_install_kind(
+                Path::new("/srv/build/debug/deps/sff-abc123"),
+                Some(home),
+                false,
+                false,
+            ),
+            InstallKind::DevBuild
+        );
+    }
+
+    #[test]
+    fn custom_target_debug_and_unknown_never_self_update() {
+        let home = Path::new("/home/alice");
+        let custom_target = Path::new("/var/tmp/my-sff-target");
+
+        // Custom CARGO_TARGET_DIR release binary must classify as DevBuild.
+        let custom_rel = classify_install_kind_detailed(
+            Path::new("/var/tmp/my-sff-target/release/sff"),
+            Some(home),
+            None,
+            Some(custom_target),
+            None,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(custom_rel, InstallKind::DevBuild);
+        assert!(!custom_rel.supports_self_update());
+
+        // Debug binary copied into ~/.local/bin must still be DevBuild.
+        let debug_local = classify_install_kind_detailed(
+            Path::new("/home/alice/.local/bin/sff"),
+            Some(home),
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(debug_local, InstallKind::DevBuild);
+        assert!(!debug_local.supports_self_update());
+
+        // Binary inside a directory with Cargo target marker must be DevBuild.
+        let marker_rel = classify_install_kind_detailed(
+            Path::new("/srv/builds/sff-out/release/sff"),
+            Some(home),
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(marker_rel, InstallKind::DevBuild);
+        assert!(!marker_rel.supports_self_update());
+
+        // Unrecognized install path defaults to Unknown with self-update disabled.
+        let unknown = classify_install_kind_detailed(
+            Path::new("/srv/custom/sff"),
+            Some(home),
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(unknown, InstallKind::Unknown);
+        assert!(!unknown.supports_self_update());
+
+        // Custom prefix recorded in install.json is eligible as UserLocalBin (release only).
+        let custom_prefix = classify_install_kind_detailed(
+            Path::new("/home/alice/apps/sff/bin/sff"),
+            Some(home),
+            None,
+            None,
+            Some(Path::new("/home/alice/apps/sff")),
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(custom_prefix, InstallKind::UserLocalBin);
+        assert!(custom_prefix.supports_self_update());
+    }
+
+    #[test]
+    fn detects_cargo_target_marker_in_ancestors() {
+        let base = std::env::temp_dir().join(format!("sff-env-marker-{}", uuid::Uuid::new_v4()));
+        let rel_dir = base.join("release");
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        let fake_bin = rel_dir.join("sff");
+        std::fs::write(&fake_bin, b"").unwrap();
+        assert!(!has_cargo_target_marker(&fake_bin));
+
+        std::fs::write(base.join(".rustc_info.json"), b"{}").unwrap();
+        assert!(has_cargo_target_marker(&fake_bin));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalizes_symlinked_home_and_dev_target() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("sff-env-canon-{}", uuid::Uuid::new_v4()));
+        let real_home = base.join("real-home");
+        let link_home = base.join("link-home");
+        let local_bin = real_home.join(".local/bin");
+        let target_rel = base.join("sff-target/release");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&target_rel).unwrap();
+        symlink(&real_home, &link_home).unwrap();
+
+        let installed_bin = local_bin.join("sff");
+        std::fs::write(&installed_bin, b"").unwrap();
+        let dev_bin = target_rel.join("sff");
+        std::fs::write(&dev_bin, b"").unwrap();
+        std::fs::write(base.join("sff-target/.rustc_info.json"), b"{}").unwrap();
+
+        let dev_symlink = local_bin.join("sff-dev-link");
+        symlink(&dev_bin, &dev_symlink).unwrap();
+
+        // Canonicalizing both exe and symlinked home preserves UserLocalBin.
+        let canon_home = canonicalize_or_keep(link_home);
+        let canon_installed = canonicalize_or_keep(installed_bin);
+        assert_eq!(
+            classify_install_kind(&canon_installed, Some(&canon_home), false, false),
+            InstallKind::UserLocalBin
+        );
+
+        // Symlink inside ~/.local/bin pointing to a Cargo target binary resolves to DevBuild.
+        let canon_dev = canonicalize_or_keep(dev_symlink);
+        assert!(has_cargo_target_marker(&canon_dev));
+        assert_eq!(
+            classify_install_kind_detailed(
+                &canon_dev,
+                Some(&canon_home),
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                has_cargo_target_marker(&canon_dev),
+            ),
+            InstallKind::DevBuild
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

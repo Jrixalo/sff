@@ -7,7 +7,7 @@ URL:            https://github.com/Jrixalo/sff
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
 
 BuildRequires:  cargo
-BuildRequires:  rust >= 1.88
+BuildRequires:  rust >= 1.97.1
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  gtk4-devel >= 4.14
 BuildRequires:  libadwaita-devel >= 1.5
@@ -28,6 +28,7 @@ mode, instant text/clipboard sync, and built-in firewall diagnostics.
 
 %build
 export CARGO_HOME="${PWD}/.cargo-home"
+export CARGO_TARGET_DIR=target
 cargo build --release --locked -p sff-cli -p sff-gui
 
 %install

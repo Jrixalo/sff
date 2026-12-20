@@ -7,6 +7,9 @@ members = [
     "packages/core",
 ]
 
+[workspace.package]
+rust-version = "1.97.1"
+
 # Full debuginfo dominates target/ size; line tables keep backtraces usable.
 [profile.dev]
 debug = "line-tables-only"

@@ -123,6 +123,9 @@ pub fn upgrade_guidance(kind: &InstallKind, release_url: &str) -> String {
         InstallKind::DevBuild => format!(
             "Running from a local build. Pull the latest commit (`git pull`) and rebuild, or view {release_url}."
         ),
+        InstallKind::Unknown => format!(
+            "Install location is unrecognized; automatic self-update is disabled for safety. Download the latest release manually from {release_url}."
+        ),
     }
 }
 
@@ -365,6 +368,11 @@ mod tests {
 
         assert!(upgrade_guidance(&InstallKind::Flatpak, "https://example.com").contains("flatpak update"));
         assert!(upgrade_guidance(&InstallKind::SystemPackage, "https://example.com").contains("package manager"));
+        assert!(
+            upgrade_guidance(&InstallKind::Unknown, "https://example.com").contains("disabled")
+        );
+        assert!(!InstallKind::DevBuild.supports_self_update());
+        assert!(!InstallKind::Unknown.supports_self_update());
     }
 
     #[tokio::test]

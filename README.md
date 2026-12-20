@@ -61,7 +61,7 @@ SFF ships build definitions and GitHub Actions release workflows for:
 - **Fedora RPM** — [`packaging/sff.spec`](packaging/sff.spec)
 - **AppImage** — [`packaging/build-appimage.sh`](packaging/build-appimage.sh)
 
-The release workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml)) is configured to build and publish these artifacts with `SHA256SUMS.txt` on the [Releases page](https://github.com/Jrixalo/sff/releases) when triggered via `v*` tags or manual `workflow_dispatch`. *(No published GitHub Release assets exist yet; `v0.7.0` is the current version.)*
+The [v0.7.0 Release](https://github.com/Jrixalo/sff/releases/tag/v0.7.0) currently publishes verified `x86_64` artifacts (`sff-x86_64-unknown-linux-musl.tar.gz`, `SFF-0.7.0-x86_64.AppImage`, `sff-0.7.0-1.fc45.x86_64.rpm`, `io.github.jrixalo.sff.flatpak`, and `SHA256SUMS.txt`). The `aarch64-unknown-linux-musl` tarball is defined in [`.github/workflows/release.yml`](.github/workflows/release.yml) and will publish automatically once the CI release workflow is repaired.
 
 ---
 
@@ -166,7 +166,7 @@ The release workflow ([`.github/workflows/release.yml`](.github/workflows/releas
 
 ## Building from Source
 
-**Requirements:** Rust (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)), `gtk4-devel` (`>= 4.14`), `libadwaita-devel` (`>= 1.5`), `glib2-devel`, and `pkg-config`.
+**Requirements:** Rust `>= 1.97.1` (release baseline pinned in [`rust-toolchain.toml`](rust-toolchain.toml)), `gtk4-devel` (`>= 4.14`), `libadwaita-devel` (`>= 1.5`), `glib2-devel`, and `pkg-config`.
 
 ```bash
 # Run Clippy and all tests

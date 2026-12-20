@@ -237,13 +237,33 @@ install_system_deps() {
 }
 
 ensure_rust() {
-  if [[ -d "${HOME}/.cargo/bin" ]]; then
-    export PATH="${HOME}/.cargo/bin:${PATH}"
+  if ! command -v cargo >/dev/null 2>&1 && [[ -d "${HOME}/.cargo/bin" ]]; then
+    export PATH="${PATH}:${HOME}/.cargo/bin"
   fi
   if ! command -v cargo >/dev/null 2>&1; then
     log "Rust not found; installing rustup in user space (no sudo)..."
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
-    export PATH="${HOME}/.cargo/bin:${PATH}"
+    export PATH="${PATH}:${HOME}/.cargo/bin"
+  fi
+}
+
+resolve_cargo_target_dir() {
+  local src_dir="$1"
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    printf '%s\n' "${CARGO_TARGET_DIR}"
+    return 0
+  fi
+  local meta_dir=""
+  if command -v cargo >/dev/null 2>&1; then
+    meta_dir="$(
+      cargo metadata --no-deps --format-version 1 --manifest-path "${src_dir}/Cargo.toml" 2>/dev/null \
+        | sed -nE 's/.*"target_directory":"([^"]+)".*/\1/p' | head -n1 || true
+    )"
+  fi
+  if [[ -n "${meta_dir}" ]]; then
+    printf '%s\n' "${meta_dir}"
+  else
+    printf '%s\n' "${src_dir}/target"
   fi
 }
 
@@ -302,6 +322,8 @@ main() {
     trap '[[ -n "${CLEANUP_DIR:-}" ]] && rm -rf "${CLEANUP_DIR}"' EXIT
 
     pushd "${SRC_DIR}" >/dev/null
+    local target_dir
+    target_dir="$(resolve_cargo_target_dir "${SRC_DIR}")"
     if [[ "${CLI_ONLY}" -eq 1 ]]; then
       log "Building release sff CLI..."
       cargo build --release --locked -p sff-cli
@@ -311,9 +333,9 @@ main() {
     fi
 
     mkdir -p "${BIN_DIR}"
-    install -Dm0755 target/release/sff "${BIN_DIR}/sff"
+    install -Dm0755 "${target_dir}/release/sff" "${BIN_DIR}/sff"
     if [[ "${CLI_ONLY}" -eq 0 ]]; then
-      install -Dm0755 target/release/sff-gui "${BIN_DIR}/sff-gui"
+      install -Dm0755 "${target_dir}/release/sff-gui" "${BIN_DIR}/sff-gui"
     fi
     popd >/dev/null
   fi

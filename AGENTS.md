@@ -1,0 +1,63 @@
+# SFF Agent & Dual-Machine Coordination Contract
+
+This file governs all AI agents and developers working on **Somewhat Fucking Fast (SFF)** across the shared SSHFS repository (`~/Shared/sff`). Full rationale and roadmap live in [docs/engineering-standard.md](docs/engineering-standard.md) (SFF Unified Engineering Standard v1.1).
+
+---
+
+## 1. Host Roles & Authority
+
+- **Flow Z13 (Fedora 45, COSMIC Wayland, `rustup` Rust `1.97.1`) — Authoritative Host:**
+  - Sole authority for Git write operations (`add`, `commit`, `rebase`, `merge`, `stash`, `checkout`, `tag`, `push`).
+  - Sole authority for `Cargo.lock` updates, GitHub issue triage/closure, and official portable release builds/publishing.
+  - Runs the release/CI baseline toolchain (`rust-toolchain.toml` = `1.97.1`, no `-C target-cpu=native`).
+- **Minisforum MS-S1 MAX (CachyOS, KDE Plasma, Fish, system Rust `1.100.1`) — Forward-Compat & Verification Host:**
+  - Mounts `~/Shared/sff` from Z13 over SSHFS 3.7.7 (`reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,dir_cache=no,auto_cache,entry_timeout=1,attr_timeout=1,negative_timeout=0`).
+  - Treats `.git/` as **strictly read-only** (`git status`, `git diff`, `git log` only — never run Git write commands or `cargo update` over SSHFS).
+  - Validates forward compatibility on system Rust `1.100.1` (`--locked`), KDE Plasma/Dolphin integration, unprivileged `ufw` diagnostics, local `PKGBUILD` builds (local validation only; never publish CachyOS native-optimized packages), and 2-host LAN interop against Z13.
+
+## 2. Single-Writer Discipline
+
+- Only **one** agent may modify files in `~/Shared/sff` at any time.
+- While one host edits, the peer host remains strictly read-only (reviewing, compiling into its own `$HOME/.cache/sff-target`, or running runtime/LAN tests) until explicit user handoff.
+- Every edit session must end with: changed-file inventory, exact verification commands and results, and a concise handoff checklist for the peer host.
+
+## 3. Mandatory Build & Cache Isolation
+
+- Never write `target/`, `dist/`, `SFF.AppDir/`, `flatpak-build/`, or `makepkg` build trees into `~/Shared/sff`.
+- Both hosts compile exclusively into `$HOME/.cache/sff-target` (`CARGO_TARGET_DIR`) and stage packaging/dist outputs under `$HOME/.cache/sff-build` and `$HOME/.cache/sff-dist`.
+- **Flow Z13:** Project-scoped Cargo isolation via `~/.local/bin/cargo` wrapper (ahead of `~/.cargo/bin`, inherited by BaoCode and systemd user sessions) + SFF-scoped `PROMPT_COMMAND` hook in `~/.bashrc`.
+- **Minisforum (CachyOS / Fish):** Project-scoped Cargo wrapper (ahead of `/usr/bin/cargo`, inherited by BaoCode) + SFF-scoped Fish `PWD` hook in `~/.config/fish/conf.d/` so `CARGO_TARGET_DIR=$HOME/.cache/sff-target` applies only inside `~/Shared/sff` without leaking to unrelated Rust projects.
+- All `cargo` invocations on Minisforum and CI must pass `--locked`.
+
+## 4. Architecture, Security & Priority Rules
+
+- Preserve the 4-crate workspace (`crates/sff-core`, `crates/sff-cli`, `crates/sff-gui`, `packages/core`) unless evidence justifies a change. Keep `packages/core` divergence minimal.
+- **Security first:** Resolve Critical/High security issues in [ISSUES.md](ISSUES.md) (`#3`, `#4`, `#5`, `#7`, `#8`, `#19`) before new feature work.
+- **Insecure sidecars disabled:** Keep `--resume-port` (`53318`) and `--fast-port` (`53319`) opt-in/disabled by default and out of `sff.service`, `sff-gui`, and firewall hints until `#5` and `#8` (mTLS, auth, dual-stack, interval checks) are verified complete.
+- **Self-update safety:** Development and unknown installs (`InstallKind::DevBuild`, `InstallKind::Unknown`) must never be self-update eligible.
+- **Experimental dependency changes:** WebRTC feature gating and `sha2` alignment are deferred experiments requiring Z13 lockfile verification, feature-unification checks, and 2-host validation before adoption.
+
+## 5. Required Verification Gates
+
+**Flow Z13 Baseline Gate (Rust `1.97.1`, required before commits/tags):**
+```bash
+# All newly added/edited Rust lines must be rustfmt-clean.
+# Full workspace check (`cargo fmt -p sff-core -p sff-cli -p sff-gui --check`) activates
+# after the dedicated pre-existing formatting cleanup commit (excluding vendored packages/core).
+cargo clippy --locked -p sff-core -p sff-cli -p sff-gui --all-targets --no-deps -- -D warnings
+cargo test --locked -p sff-core -p sff-cli -p sff-gui
+cargo build --release --locked -p sff-cli -p sff-gui
+test ! -e target && test ! -e dist
+```
+
+**Minisforum Forward-Compat Gate (CachyOS, system Rust `1.100.1`, read-only on repo):**
+```bash
+cargo clippy --locked -p sff-core -p sff-cli -p sff-gui --all-targets --no-deps -- -D warnings
+cargo test --locked -p sff-core -p sff-cli -p sff-gui
+test ! -e target && test ! -e dist
+```
+
+## 6. Outstanding Host Verification Tasks
+
+- **Minisforum SSHFS 3.7.7 mount optimisation:** Apply and persist the recommended mount options (`reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,dir_cache=no,auto_cache,entry_timeout=1,attr_timeout=1,negative_timeout=0`).
+- **Minisforum KDE Plasma cold-start check (`#6`):** Cold-start `sff-gui <file>` on KDE Plasma Wayland to confirm `#6` (`GLib-GIO-CRITICAL`) is resolved before Z13 closes `#6` on GitHub.

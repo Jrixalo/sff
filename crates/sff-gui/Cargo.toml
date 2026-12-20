@@ -2,6 +2,7 @@
 name = "sff-gui"
 version = "0.7.0"
 edition = "2024"
+rust-version.workspace = true
 license = "Apache-2.0"
 description = "Native GTK4/libadwaita GUI for Somewhat Fucking Fast (SFF)"
 

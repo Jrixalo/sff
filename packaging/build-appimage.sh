@@ -1,19 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build an SFF AppImage from release binaries in target/release/.
+# Build an SFF AppImage from release binaries in CARGO_TARGET_DIR (or target/release/).
 # Requires appimagetool in PATH (https://github.com/AppImage/appimagetool).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="${1:-${ROOT_DIR}/dist}"
+CACHE_BASE="${XDG_CACHE_HOME:-${HOME}/.cache}"
+OUT_DIR="${1:-${SFF_DIST_DIR:-${CACHE_BASE}/sff-dist}}"
+BUILD_DIR="${SFF_BUILD_DIR:-${CACHE_BASE}/sff-build}"
 VERSION="${SFF_VERSION:-0.7.0}"
 ARCH="${SFF_ARCH:-$(uname -m)}"
-APPDIR="${ROOT_DIR}/target/SFF.AppDir"
+
+resolve_target_dir() {
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    printf '%s\n' "${CARGO_TARGET_DIR}"
+    return 0
+  fi
+  local meta_dir=""
+  if command -v cargo >/dev/null 2>&1; then
+    meta_dir="$(
+      cargo metadata --no-deps --format-version 1 --manifest-path "${ROOT_DIR}/Cargo.toml" 2>/dev/null \
+        | sed -nE 's/.*"target_directory":"([^"]+)".*/\1/p' | head -n1 || true
+    )"
+  fi
+  if [[ -n "${meta_dir}" ]]; then
+    printf '%s\n' "${meta_dir}"
+  else
+    printf '%s\n' "${ROOT_DIR}/target"
+  fi
+}
+
+TARGET_DIR="$(resolve_target_dir)"
+APPDIR="${BUILD_DIR}/SFF.AppDir"
 APPIMAGE="${OUT_DIR}/SFF-${VERSION}-${ARCH}.AppImage"
 
 for bin in sff sff-gui; do
-  if [[ ! -x "${ROOT_DIR}/target/release/${bin}" ]]; then
-    echo "Missing ${ROOT_DIR}/target/release/${bin}; run: cargo build --release -p sff-cli -p sff-gui" >&2
+  if [[ ! -x "${TARGET_DIR}/release/${bin}" ]]; then
+    echo "Missing ${TARGET_DIR}/release/${bin}; run: cargo build --release --locked -p sff-cli -p sff-gui" >&2
     exit 1
   fi
 done
@@ -31,8 +54,8 @@ mkdir -p \
   "${APPDIR}/usr/share/icons/hicolor/scalable/apps" \
   "${OUT_DIR}"
 
-install -Dm0755 "${ROOT_DIR}/target/release/sff" "${APPDIR}/usr/bin/sff"
-install -Dm0755 "${ROOT_DIR}/target/release/sff-gui" "${APPDIR}/usr/bin/sff-gui"
+install -Dm0755 "${TARGET_DIR}/release/sff" "${APPDIR}/usr/bin/sff"
+install -Dm0755 "${TARGET_DIR}/release/sff-gui" "${APPDIR}/usr/bin/sff-gui"
 install -Dm0644 "${ROOT_DIR}/packaging/io.github.jrixalo.sff.desktop" \
   "${APPDIR}/usr/share/applications/io.github.jrixalo.sff.desktop"
 install -Dm0644 "${ROOT_DIR}/packaging/io.github.jrixalo.sff.metainfo.xml" \
