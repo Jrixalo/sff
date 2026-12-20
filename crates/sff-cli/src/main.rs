@@ -1,13 +1,18 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use sff_core::bug_report::{generate_bug_report, new_issue_url};
 use sff_core::device_cert::DeviceIdentity;
+use sff_core::env_detect::{
+    DesktopEnv, detect_desktop_env, detect_distro, detect_file_managers, detect_install_kind,
+};
 use sff_core::fast_mode::{
     DEFAULT_FAST_PORT, DEFAULT_STREAMS, FastEvent, collect_entries, send_batch_fast,
     send_file_parallel, send_text_fast, start_fast_server,
 };
-use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, config_dir, data_dir};
+use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, cache_dir, config_dir, data_dir};
 use sff_core::integrity::{ConflictPolicy, hash_file_blake3};
 use sff_core::localsend::model::discovery::ProtocolType;
+use sff_core::logging::{SffLogLayer, clear_logs, default_log_dir, read_recent_logs};
 use sff_core::net_diag::{FirewallStatus, collect_diagnostics};
 use sff_core::peers::{PeerStore, parse_peer_addr};
 use sff_core::protocol::{
@@ -17,11 +22,19 @@ use sff_core::protocol::{
 use sff_core::resume::{
     DEFAULT_RESUME_PORT, ResumeStore, send_file_resumable, start_resume_server,
 };
+use sff_core::settings::Settings;
 use sff_core::stats::{format_bytes_mb, format_eta, format_speed_mbps};
+use sff_core::sysinfo::collect_system_info;
+use sff_core::updater::{
+    UpdateStatus, apply_cli_tarball_update, check_for_update, download_and_verify_asset,
+    matching_cli_asset_name, upgrade_guidance,
+};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
+use tracing_subscriber::prelude::*;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ConflictArg {
@@ -90,8 +103,57 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_FAST_PORT)]
         fast_port: u16,
     },
-    /// Install `.desktop`, SVG icon, `systemd --user` service, and Nautilus/Dolphin actions (no sudo).
-    InstallDesktop,
+    /// Install `.desktop`, SVG icon, `systemd --user` service, and detected file-manager actions (no sudo).
+    InstallDesktop {
+        /// Install both Nautilus and Dolphin actions regardless of detected desktop environment.
+        #[arg(long)]
+        all_de: bool,
+        /// Optional install prefix used to update Exec/ExecStart paths (defaults to ~/.local).
+        #[arg(long)]
+        prefix: Option<PathBuf>,
+    },
+    /// Check for new GitHub releases and update `~/.local/bin/sff` (SHA-256 verified).
+    Update {
+        /// Only check for updates without downloading or installing.
+        #[arg(long)]
+        check: bool,
+        /// Skip the confirmation prompt before replacing `~/.local/bin/sff`.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Output machine-readable JSON (implies --check).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Display OS, desktop, install method, hardware, and firewall summary.
+    Sysinfo {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Include LAN IP addresses (redacted by default).
+        #[arg(long)]
+        include_network: bool,
+    },
+    /// View or clear automatic WARN/ERROR diagnostic logs (user files never logged).
+    Logs {
+        /// Number of recent lines to display.
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
+        /// Delete persisted log files.
+        #[arg(long)]
+        clear: bool,
+        /// Do not mask LAN IP addresses and peer aliases when displaying.
+        #[arg(long)]
+        include_network: bool,
+    },
+    /// Generate a redacted Markdown bug report ready to copy or submit manually.
+    BugReport {
+        /// Write the Markdown report to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Include LAN IP addresses and peer aliases (redacted by default).
+        #[arg(long)]
+        include_network: bool,
+    },
     /// Run the dual-stack Protocol v2.2 receive daemon (`systemd --user` friendly).
     Serve {
         /// TCP/UDP discovery and transfer port.
@@ -252,12 +314,27 @@ fn default_save_dir() -> PathBuf {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let settings = config_dir()
+        .map(|d| Settings::load(&d))
+        .unwrap_or_default();
+
+    let fmt_layer = tracing_subscriber::fmt::layer().with_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    if let Some(log_dir) = default_log_dir() {
+        let (file_layer, _handle) = SffLogLayer::new(
+            log_dir,
+            settings.error_logging_enabled,
+            settings.redact_network_details,
+        );
+        tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(file_layer)
+            .init();
+    } else {
+        tracing_subscriber::registry().with(fmt_layer).init();
+    }
 
     let cli = Cli::parse();
 
@@ -518,47 +595,203 @@ async fn main() -> Result<()> {
             send_text_fast(&addr, &id.alias, &message).await?;
             println!("Sent instant text ({} bytes) to {addr}", message.len());
         }
-        Commands::InstallDesktop => {
-            let home = dirs::home_dir().context("could not resolve home directory")?;
-            let apps = home.join(".local/share/applications");
-            let icons = home.join(".local/share/icons/hicolor/scalable/apps");
-            let systemd = home.join(".config/systemd/user");
-            let nautilus = home.join(".local/share/nautilus/scripts");
-            let dolphin = home.join(".local/share/kio/servicemenus");
+        Commands::InstallDesktop { all_de, prefix } => {
+            let data_home = dirs::data_dir().context("could not resolve XDG data directory")?;
+            let config_home = dirs::config_dir().context("could not resolve XDG config directory")?;
+            let apps = data_home.join("applications");
+            let icons = data_home.join("icons/hicolor/scalable/apps");
+            let systemd = config_home.join("systemd/user");
 
-            for d in [&apps, &icons, &systemd, &nautilus, &dolphin] {
+            let distro = detect_distro();
+            let de = detect_desktop_env();
+            let fms = detect_file_managers();
+            let has_nautilus = all_de || de == DesktopEnv::Gnome || fms.iter().any(|f| f == "nautilus");
+            let has_dolphin = all_de || de == DesktopEnv::Kde || fms.iter().any(|f| f == "dolphin");
+
+            for d in [&apps, &icons, &systemd] {
                 std::fs::create_dir_all(d)?;
             }
 
-            let desktop_src = include_str!("../../../packaging/io.github.jrixalo.sff.desktop");
+            let mut desktop_content =
+                include_str!("../../../packaging/io.github.jrixalo.sff.desktop").to_string();
             let icon_src = include_str!("../../../assets/sff-mark.svg");
-            let service_src = include_str!("../../../packaging/sff.service");
-            let nautilus_src = include_str!("../../../packaging/nautilus-send-with-sff.sh");
-            let dolphin_src = include_str!("../../../packaging/sff-send.desktop");
+            let mut service_content = include_str!("../../../packaging/sff.service").to_string();
 
-            std::fs::write(apps.join("io.github.jrixalo.sff.desktop"), desktop_src)?;
-            std::fs::write(icons.join("io.github.jrixalo.sff.svg"), icon_src)?;
-            std::fs::write(systemd.join("sff.service"), service_src)?;
-
-            let nautilus_dst = nautilus.join("Send with SFF");
-            std::fs::write(&nautilus_dst, nautilus_src)?;
-            let dolphin_dst = dolphin.join("sff-send.desktop");
-            std::fs::write(&dolphin_dst, dolphin_src)?;
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&nautilus_dst, std::fs::Permissions::from_mode(0o755));
-                let _ = std::fs::set_permissions(&dolphin_dst, std::fs::Permissions::from_mode(0o755));
+            if let Some(pref) = &prefix {
+                let default_prefix = dirs::home_dir().map(|h| h.join(".local"));
+                if default_prefix.as_deref() != Some(pref.as_path()) {
+                    let bin_dir = pref.join("bin");
+                    service_content = service_content.replace(
+                        "%h/.local/bin/sff",
+                        &bin_dir.join("sff").display().to_string(),
+                    );
+                    desktop_content = desktop_content.replace(
+                        "Exec=sff-gui",
+                        &format!("Exec={}", bin_dir.join("sff-gui").display()),
+                    );
+                }
             }
 
+            let desktop_dst = apps.join("io.github.jrixalo.sff.desktop");
+            let icon_dst = icons.join("io.github.jrixalo.sff.svg");
+            let service_dst = systemd.join("sff.service");
+            std::fs::write(&desktop_dst, desktop_content)?;
+            std::fs::write(&icon_dst, icon_src)?;
+            std::fs::write(&service_dst, service_content)?;
+
+            println!(
+                "Detected: {} | Desktop: {} | File managers: {}",
+                distro.pretty_name,
+                de.as_str(),
+                if fms.is_empty() { "none".to_string() } else { fms.join(", ") }
+            );
             println!("Installed user desktop integration (no sudo):");
-            println!("  {}", apps.join("io.github.jrixalo.sff.desktop").display());
-            println!("  {}", icons.join("io.github.jrixalo.sff.svg").display());
-            println!("  {}", systemd.join("sff.service").display());
-            println!("  {}", nautilus_dst.display());
-            println!("  {}", dolphin_dst.display());
+            println!("  {}", desktop_dst.display());
+            println!("  {}", icon_dst.display());
+            println!("  {}", service_dst.display());
+
+            if has_nautilus {
+                let nautilus = data_home.join("nautilus/scripts");
+                std::fs::create_dir_all(&nautilus)?;
+                let nautilus_dst = nautilus.join("Send with SFF");
+                std::fs::write(&nautilus_dst, include_str!("../../../packaging/nautilus-send-with-sff.sh"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&nautilus_dst, std::fs::Permissions::from_mode(0o755));
+                }
+                println!("  {}", nautilus_dst.display());
+            }
+
+            if has_dolphin {
+                let dolphin = data_home.join("kio/servicemenus");
+                std::fs::create_dir_all(&dolphin)?;
+                let dolphin_dst = dolphin.join("sff-send.desktop");
+                std::fs::write(&dolphin_dst, include_str!("../../../packaging/sff-send.desktop"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dolphin_dst, std::fs::Permissions::from_mode(0o755));
+                }
+                println!("  {}", dolphin_dst.display());
+            }
+
+            if de == DesktopEnv::Cosmic {
+                println!("Note: COSMIC uses standard XDG .desktop launcher / Open With entries (installed above).");
+            }
             println!("Enable background daemon with: systemctl --user enable --now sff.service");
+        }
+        Commands::Update { check, yes, json } => {
+            let c_dir = cache_dir().context("could not resolve cache directory")?;
+            let current = env!("CARGO_PKG_VERSION");
+            let kind = detect_install_kind();
+            let status = check_for_update(current, &c_dir, None, true).await?;
+
+            if json {
+                let payload = match &status {
+                    UpdateStatus::UpdateAvailable { current, release } => serde_json::json!({
+                        "status": "update_available",
+                        "current": current,
+                        "latest": release.tag_name,
+                        "url": release.html_url,
+                        "install_kind": kind.as_str(),
+                    }),
+                    UpdateStatus::UpToDate { current } => serde_json::json!({
+                        "status": "up_to_date",
+                        "current": current,
+                        "install_kind": kind.as_str(),
+                    }),
+                    UpdateStatus::Skipped { current, tag } => serde_json::json!({
+                        "status": "skipped",
+                        "current": current,
+                        "latest": tag,
+                    }),
+                    UpdateStatus::NoReleasesPublished => serde_json::json!({
+                        "status": "no_releases_published",
+                        "current": current,
+                    }),
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(());
+            }
+
+            match status {
+                UpdateStatus::NoReleasesPublished => {
+                    println!("SFF {current}: no published GitHub releases yet.");
+                }
+                UpdateStatus::UpToDate { current } => {
+                    println!("SFF {current} is up to date.");
+                }
+                UpdateStatus::Skipped { current, tag } => {
+                    println!("SFF {current} (latest {tag} is marked skipped).");
+                }
+                UpdateStatus::UpdateAvailable { current, release } => {
+                    println!("Update available: {current} -> {}", release.tag_name);
+                    println!("Release page: {}", release.html_url);
+                    println!("{}", upgrade_guidance(&kind, &release.html_url));
+                    if check || !kind.supports_self_update() {
+                        return Ok(());
+                    }
+                    if !yes {
+                        print!("Download, verify SHA-256, and replace current `sff` binary? [y/N] ");
+                        io::stdout().flush()?;
+                        let mut answer = String::new();
+                        io::stdin().read_line(&mut answer)?;
+                        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                            println!("Update canceled.");
+                            return Ok(());
+                        }
+                    }
+                    let asset_name = matching_cli_asset_name();
+                    let dl_dir = c_dir.join("updates");
+                    let tarball = download_and_verify_asset(&release, &asset_name, &dl_dir).await?;
+                    let exe = std::env::current_exe().context("could not locate current sff binary")?;
+                    apply_cli_tarball_update(&tarball, &exe)?;
+                    println!("Updated {} to {} (SHA-256 verified).", exe.display(), release.tag_name);
+                }
+            }
+        }
+        Commands::Sysinfo { json, include_network } => {
+            let redact = !include_network;
+            let info = collect_system_info(None, redact);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("{}", info.summary_text());
+            }
+        }
+        Commands::Logs { tail, clear, include_network } => {
+            let log_dir = default_log_dir().context("could not resolve log directory")?;
+            if clear {
+                clear_logs(&log_dir)?;
+                println!("Cleared logs in {}", log_dir.display());
+            } else {
+                let redact = !include_network;
+                let lines = read_recent_logs(&log_dir, tail, redact);
+                if lines.is_empty() {
+                    println!("No WARN/ERROR entries recorded in {}", log_dir.display());
+                } else {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+            }
+        }
+        Commands::BugReport { output, include_network } => {
+            let redact = !include_network;
+            let info = collect_system_info(None, redact);
+            let logs = default_log_dir()
+                .map(|d| read_recent_logs(&d, 80, redact))
+                .unwrap_or_default();
+            let report = generate_bug_report(&info, &logs, redact);
+            if let Some(path) = output {
+                std::fs::write(&path, &report)
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+                println!("Saved redacted bug report to {}", path.display());
+                println!("Submit manually at: {}", new_issue_url(&format!("Bug report (SFF {})", info.sff_version)));
+            } else {
+                print!("{report}");
+            }
         }
         Commands::Serve {
             port,

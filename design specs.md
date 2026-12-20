@@ -91,7 +91,7 @@ Every surface combines four gentle layers:
 | `assets/architecture.svg` | `1200×292` | Calm 4-stage Protocol v2.2 flow diagram |
 | `assets/badge-protocol.svg` | `144×28` | Capsule badge (`protocol \| v2.2`) |
 | `assets/badge-stack.svg` | `174×28` | Capsule badge (`stack \| rust + gtk4`) |
-| `assets/badge-tests.svg` | `164×28` | Capsule badge (`tests \| 22/22 pass`) |
+| `assets/badge-tests.svg` | `164×28` | Capsule badge (`tests \| 33/33 pass`) |
 | `assets/badge-license.svg` | `174×28` | Capsule badge (`license \| apache-2.0`) |
 | `assets/icons/*.svg` | `24×24` | 6 rounded pebble icons (`identity`, `peers`, `protocol`, `verify`, `share`, `diag`) |
 

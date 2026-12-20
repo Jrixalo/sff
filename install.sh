@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Somewhat Fucking Fast (SFF) cross-distro installer
-# Tested design targets: Fedora (dnf) and CachyOS / Arch Linux (pacman).
+# Somewhat Fucking Fast (SFF) official universal installer
+# Auto-detects Fedora (including Atomic/immutable), CachyOS / Arch Linux,
+# and desktop environments (GNOME, KDE Plasma, COSMIC, headless).
 #
 # Usage:
 #   ./install.sh [options]
@@ -10,17 +11,24 @@ set -euo pipefail
 #
 # Options:
 #   --prefix <dir>      Install prefix (default: "$HOME/.local")
-#   --cli-only          Build and install only the `sff` CLI/daemon (no GTK4 deps)
+#   --cli-only          Install only the `sff` CLI/daemon (no GTK4 deps)
+#   --from-source       Skip prebuilt release check and build from source
 #   --skip-deps         Do not install system packages via dnf/pacman
+#   --all-de            Install both Nautilus and Dolphin file-manager actions
 #   --enable-service    Enable and start `sff.service` (`systemctl --user`)
 #   --no-firewall-hint  Skip running `sff diag` at the end
 #   --uninstall         Remove installed binaries and user desktop integration
 #   -h, --help          Show this help
 
-REPO_URL="https://github.com/Jrixalo/sff.git"
+REPO_OWNER="Jrixalo"
+REPO_NAME="sff"
+REPO_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}.git"
+API_LATEST="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
 PREFIX="${HOME}/.local"
 CLI_ONLY=0
+FROM_SOURCE=0
 SKIP_DEPS=0
+ALL_DE=0
 ENABLE_SERVICE=0
 SHOW_DIAG=1
 UNINSTALL=0
@@ -36,8 +44,16 @@ while [[ $# -gt 0 ]]; do
       CLI_ONLY=1
       shift
       ;;
+    --from-source)
+      FROM_SOURCE=1
+      shift
+      ;;
     --skip-deps)
       SKIP_DEPS=1
+      shift
+      ;;
+    --all-de)
+      ALL_DE=1
       shift
       ;;
     --enable-service)
@@ -53,7 +69,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '3,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '3,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -73,11 +89,31 @@ warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*" >&2; }
 detect_distro() {
   DISTRO_ID="unknown"
   DISTRO_LIKE=""
+  IS_IMMUTABLE=0
   if [[ -r /etc/os-release ]]; then
     # shellcheck disable=SC1091
     . /etc/os-release
     DISTRO_ID="${ID:-unknown}"
     DISTRO_LIKE="${ID_LIKE:-}"
+  fi
+  if [[ -e /run/ostree-booted ]]; then
+    IS_IMMUTABLE=1
+  fi
+}
+
+detect_desktop() {
+  local combined="${XDG_CURRENT_DESKTOP:-}:${DESKTOP_SESSION:-}"
+  combined="${combined,,}"
+  if [[ "${combined}" == *cosmic* ]]; then
+    DETECTED_DE="COSMIC"
+  elif [[ "${combined}" == *gnome* || "${combined}" == *ubuntu* ]]; then
+    DETECTED_DE="GNOME"
+  elif [[ "${combined}" == *kde* || "${combined}" == *plasma* ]]; then
+    DETECTED_DE="KDE"
+  elif [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
+    DETECTED_DE="Headless"
+  else
+    DETECTED_DE="${XDG_CURRENT_DESKTOP:-Unknown}"
   fi
 }
 
@@ -102,15 +138,63 @@ do_uninstall() {
     "${CONFIG_HOME}/systemd/user/sff.service" \
     "${DATA_HOME}/nautilus/scripts/Send with SFF" \
     "${DATA_HOME}/kio/servicemenus/sff-send.desktop" \
-    "${HOME}/.local/share/applications/io.github.jrixalo.sff.desktop" \
-    "${HOME}/.local/share/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg" \
-    "${HOME}/.config/systemd/user/sff.service" \
-    "${HOME}/.local/share/nautilus/scripts/Send with SFF" \
-    "${HOME}/.local/share/kio/servicemenus/sff-send.desktop"
+    "${DATA_HOME}/sff/install.json"
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${DATA_HOME}/applications" >/dev/null 2>&1 || true
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "${DATA_HOME}/icons/hicolor" >/dev/null 2>&1 || true
-  log "Uninstalled. User identity/history/peers under ~/.config/sff and ~/.local/share/sff were left intact."
+  if [[ "${DETECTED_DE}" == "KDE" ]]; then
+    command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+    command -v kbuildsycoca5 >/dev/null 2>&1 && kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
+  fi
+  log "Uninstalled. User identity/history/peers/settings under ~/.config/sff and ~/.local/share/sff were left intact."
   exit 0
+}
+
+try_install_prebuilt_cli() {
+  if [[ "${FROM_SOURCE}" -eq 1 || "${CLI_ONLY}" -eq 0 ]]; then
+    return 1
+  fi
+  if ! command -v curl >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+    return 1
+  fi
+
+  local arch
+  arch="$(uname -m)"
+  local asset="sff-${arch}-unknown-linux-musl.tar.gz"
+  local tmp_dir
+  tmp_dir="$(mktemp -d -t sff-prebuilt.XXXXXX)"
+
+  local json
+  if ! json="$(curl -fsSL -H "User-Agent: sff-installer" "${API_LATEST}" 2>/dev/null)"; then
+    rm -rf "${tmp_dir}"
+    return 1
+  fi
+
+  local asset_url sums_url
+  asset_url="$(printf '%s' "${json}" | tr ',' '\n' | grep -F "\"browser_download_url\"" | grep -F "/${asset}\"" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+  sums_url="$(printf '%s' "${json}" | tr ',' '\n' | grep -F "\"browser_download_url\"" | grep -F "/SHA256SUMS.txt\"" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+
+  if [[ -z "${asset_url}" || -z "${sums_url}" ]]; then
+    rm -rf "${tmp_dir}"
+    return 1
+  fi
+
+  log "Downloading prebuilt ${asset} and verifying SHA-256..."
+  if ! curl -fsSL -o "${tmp_dir}/${asset}" "${asset_url}" || ! curl -fsSL -o "${tmp_dir}/SHA256SUMS.txt" "${sums_url}"; then
+    rm -rf "${tmp_dir}"
+    return 1
+  fi
+
+  if ! (cd "${tmp_dir}" && grep -F "${asset}" SHA256SUMS.txt | sha256sum -c - >/dev/null 2>&1); then
+    warn "SHA-256 verification failed for prebuilt asset; falling back to source build."
+    rm -rf "${tmp_dir}"
+    return 1
+  fi
+
+  mkdir -p "${BIN_DIR}"
+  tar -C "${tmp_dir}" -xzf "${tmp_dir}/${asset}" sff
+  install -Dm0755 "${tmp_dir}/sff" "${BIN_DIR}/sff"
+  rm -rf "${tmp_dir}"
+  return 0
 }
 
 install_system_deps() {
@@ -120,6 +204,12 @@ install_system_deps() {
   fi
 
   if is_fedora; then
+    if [[ "${IS_IMMUTABLE}" -eq 1 ]]; then
+      warn "Detected immutable Fedora (${DISTRO_ID}, ostree)."
+      warn "For the GUI, prefer the Flatpak bundle from GitHub Releases rather than layering dev packages via rpm-ostree."
+      warn "Continuing without modifying the host image; pass --cli-only for a static/local CLI build."
+      return 0
+    fi
     local pkgs=(gcc pkgconf-pkg-config git curl)
     if [[ "${CLI_ONLY}" -eq 0 ]]; then
       pkgs+=(gtk4-devel libadwaita-devel glib2-devel)
@@ -138,9 +228,10 @@ install_system_deps() {
     log "Detected CachyOS/Arch (${DISTRO_ID}); ensuring build dependencies via pacman..."
     sudo pacman -S --needed --noconfirm "${pkgs[@]}"
   else
-    warn "Unrecognized distro (${DISTRO_ID}). Make sure gcc/clang, pkg-config, git, curl"
+    warn "Unrecognized distro (${DISTRO_ID}). Auto-install is only enabled for Fedora and CachyOS/Arch."
+    warn "Ensure gcc/clang, pkg-config, git, curl"
     if [[ "${CLI_ONLY}" -eq 0 ]]; then
-      warn "and GTK4 (>= 4.14) + libadwaita (>= 1.5) development headers are installed."
+      warn "and GTK4 (>= 4.14) + libadwaita (>= 1.5) dev headers are installed (or use Flatpak / --cli-only)."
     fi
   fi
 }
@@ -153,9 +244,6 @@ ensure_rust() {
     log "Rust not found; installing rustup in user space (no sudo)..."
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
     export PATH="${HOME}/.cargo/bin:${PATH}"
-  fi
-  if ! command -v rustup >/dev/null 2>&1; then
-    warn "cargo found without rustup; ensure your Rust version matches rust-toolchain.toml."
   fi
 }
 
@@ -177,48 +265,76 @@ prepare_source() {
   fi
 }
 
+write_install_marker() {
+  local version="$1"
+  mkdir -p "${DATA_HOME}/sff"
+  cat > "${DATA_HOME}/sff/install.json" <<EOF
+{
+  "install_kind": "UserLocalBin",
+  "version": "${version}",
+  "prefix": "${PREFIX}",
+  "distro": "${DISTRO_ID}",
+  "desktop_env": "${DETECTED_DE}"
+}
+EOF
+}
+
 main() {
   detect_distro
+  detect_desktop
 
   if [[ "${UNINSTALL}" -eq 1 ]]; then
     do_uninstall
   fi
 
-  install_system_deps
-  ensure_rust
-  prepare_source
-  trap '[[ -n "${CLEANUP_DIR:-}" ]] && rm -rf "${CLEANUP_DIR}"' EXIT
+  log "Detected distro: ${DISTRO_ID} (immutable=${IS_IMMUTABLE}) | desktop: ${DETECTED_DE}"
 
-  pushd "${SRC_DIR}" >/dev/null
-  if [[ "${CLI_ONLY}" -eq 1 ]]; then
-    log "Building release sff CLI..."
-    cargo build --release --locked -p sff-cli
+  if [[ "${DETECTED_DE}" == "Headless" && "${CLI_ONLY}" -eq 0 ]]; then
+    warn "No DISPLAY/WAYLAND_DISPLAY detected; consider --cli-only for headless installs."
+  fi
+
+  if try_install_prebuilt_cli; then
+    log "Installed verified prebuilt sff CLI to ${BIN_DIR}/sff"
   else
-    log "Building release sff CLI and sff-gui..."
-    cargo build --release --locked -p sff-cli -p sff-gui
+    install_system_deps
+    ensure_rust
+    prepare_source
+    trap '[[ -n "${CLEANUP_DIR:-}" ]] && rm -rf "${CLEANUP_DIR}"' EXIT
+
+    pushd "${SRC_DIR}" >/dev/null
+    if [[ "${CLI_ONLY}" -eq 1 ]]; then
+      log "Building release sff CLI..."
+      cargo build --release --locked -p sff-cli
+    else
+      log "Building release sff CLI and sff-gui..."
+      cargo build --release --locked -p sff-cli -p sff-gui
+    fi
+
+    mkdir -p "${BIN_DIR}"
+    install -Dm0755 target/release/sff "${BIN_DIR}/sff"
+    if [[ "${CLI_ONLY}" -eq 0 ]]; then
+      install -Dm0755 target/release/sff-gui "${BIN_DIR}/sff-gui"
+    fi
+    popd >/dev/null
   fi
 
-  mkdir -p "${BIN_DIR}"
-  install -Dm0755 target/release/sff "${BIN_DIR}/sff"
-  if [[ "${CLI_ONLY}" -eq 0 ]]; then
-    install -Dm0755 target/release/sff-gui "${BIN_DIR}/sff-gui"
+  local desktop_args=(--prefix "${PREFIX}")
+  if [[ "${ALL_DE}" -eq 1 ]]; then
+    desktop_args+=(--all-de)
   fi
-  popd >/dev/null
+  log "Installing desktop integration for ${DETECTED_DE}..."
+  "${BIN_DIR}/sff" install-desktop "${desktop_args[@]}"
 
-  log "Installing desktop entry, icon, systemd --user unit, and Nautilus/Dolphin actions..."
-  "${BIN_DIR}/sff" install-desktop
-
-  # Keep sff.service and desktop launcher working for custom --prefix paths.
-  # (`sff install-desktop` currently writes directly under ~/.config and ~/.local/share.)
-  if [[ "${PREFIX}" != "${HOME}/.local" ]]; then
-    local unit="${HOME}/.config/systemd/user/sff.service"
-    local desktop="${HOME}/.local/share/applications/io.github.jrixalo.sff.desktop"
-    [[ -f "${unit}" ]] && sed -i "s|%h/.local/bin/sff|${BIN_DIR}/sff|g" "${unit}"
-    [[ -f "${desktop}" ]] && sed -i "s|^Exec=sff-gui|Exec=${BIN_DIR}/sff-gui|g" "${desktop}"
-  fi
+  local installed_ver
+  installed_ver="$("${BIN_DIR}/sff" --version | awk '{print $2}')"
+  write_install_marker "${installed_ver}"
 
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${DATA_HOME}/applications" >/dev/null 2>&1 || true
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "${DATA_HOME}/icons/hicolor" >/dev/null 2>&1 || true
+  if [[ "${DETECTED_DE}" == "KDE" ]]; then
+    command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+    command -v kbuildsycoca5 >/dev/null 2>&1 && kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
+  fi
 
   if [[ "${ENABLE_SERVICE}" -eq 1 ]]; then
     if command -v systemctl >/dev/null 2>&1; then
@@ -230,7 +346,7 @@ main() {
     fi
   fi
 
-  log "Installed $("${BIN_DIR}/sff" --version) to ${BIN_DIR}"
+  log "Installed SFF ${installed_ver} to ${BIN_DIR}"
   if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     warn "${BIN_DIR} is not in your PATH. Add: export PATH=\"${BIN_DIR}:\$PATH\""
   fi

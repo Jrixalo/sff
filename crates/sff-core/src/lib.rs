@@ -6,13 +6,19 @@
 
 pub use localsend;
 
+pub mod bug_report;
 pub mod device_cert;
+pub mod env_detect;
 pub mod fast_mode;
 pub mod history;
 pub mod identity;
 pub mod integrity;
+pub mod logging;
 pub mod net_diag;
 pub mod peers;
 pub mod protocol;
 pub mod resume;
+pub mod settings;
 pub mod stats;
+pub mod sysinfo;
+pub mod updater;

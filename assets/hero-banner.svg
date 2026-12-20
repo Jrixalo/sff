@@ -122,7 +122,7 @@
 
     <!-- Bottom calm rule -->
     <line x1="52" y1="322" x2="1228" y2="322" stroke="#F5EBDC" stroke-opacity="0.065"/>
-    <text x="54" y="341" fill="#7D7366" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">no cloud  ·  no accounts  ·  apache-2.0  ·  v0.6.0</text>
+    <text x="54" y="341" fill="#7D7366" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">no cloud  ·  no accounts  ·  apache-2.0  ·  v0.7.0</text>
     <text x="1226" y="341" text-anchor="end" fill="#7D7366" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">wayland + x11</text>
 
     <!-- Tactile matte grain overlay -->

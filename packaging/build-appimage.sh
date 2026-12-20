@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-${ROOT_DIR}/dist}"
-VERSION="${SFF_VERSION:-0.6.0}"
+VERSION="${SFF_VERSION:-0.7.0}"
 ARCH="${SFF_ARCH:-$(uname -m)}"
 APPDIR="${ROOT_DIR}/target/SFF.AppDir"
 APPIMAGE="${OUT_DIR}/SFF-${VERSION}-${ARCH}.AppImage"

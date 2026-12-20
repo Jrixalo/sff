@@ -1,3 +1,5 @@
+mod settings_page;
+
 use gtk4::gdk;
 use gtk4::gdk_pixbuf::Pixbuf;
 use gtk4::gio::{self, MemoryInputStream};
@@ -6,24 +8,29 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use sff_core::device_cert::DeviceIdentity;
+use sff_core::env_detect::detect_install_kind;
 use sff_core::fast_mode::{DEFAULT_FAST_PORT, send_text_fast};
 use sff_core::history::{HistoryEntry, HistoryStore, TransferDirection};
-use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, config_dir, data_dir};
+use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, cache_dir, config_dir, data_dir};
 use sff_core::integrity::ConflictPolicy;
 use sff_core::localsend::model::discovery::ProtocolType;
+use sff_core::logging::{LogHandle, SffLogLayer, default_log_dir};
 use sff_core::net_diag::{FirewallStatus, collect_diagnostics};
 use sff_core::peers::{PeerRecord, PeerStore, now_unix, parse_peer_addr};
 use sff_core::protocol::{
     ReceiveServerOptions, RunningReceiveServer, SendOptions, discover_peers_v2, send_files_v2,
     start_receive_server,
 };
+use sff_core::settings::Settings;
 use sff_core::stats::{format_bytes_mb, format_eta, format_speed_mbps};
+use sff_core::updater::{ReleaseInfo, UpdateStatus, check_for_update, upgrade_guidance};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
+use tracing_subscriber::prelude::*;
 
 const THEME_CSS: &str = include_str!("style.css");
 const APP_MARK_SVG: &[u8] = include_bytes!("../../../assets/sff-mark.svg");
@@ -59,6 +66,10 @@ enum UiEvent {
         path: PathBuf,
         bytes: u64,
         blake3_hex: String,
+    },
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<UpdateStatus, String>,
     },
 }
 
@@ -275,10 +286,12 @@ fn rebuild_history_rows(list: &gtk4::ListBox, store: &HistoryStore, query: &str)
     }
 }
 
-fn default_save_dir() -> PathBuf {
-    dirs::download_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
+fn conflict_to_index(policy: ConflictPolicy) -> u32 {
+    match policy {
+        ConflictPolicy::AutoRename => 0,
+        ConflictPolicy::SkipIdentical => 1,
+        ConflictPolicy::Overwrite => 2,
+    }
 }
 
 fn conflict_from_index(idx: u32) -> ConflictPolicy {
@@ -514,7 +527,15 @@ fn populate_network_page(
     container.append(&page);
 }
 
-fn build_ui(app: &adw::Application) {
+type FileQueueCallback = Rc<RefCell<Option<Rc<dyn Fn(Vec<PathBuf>)>>>>;
+
+fn build_ui(
+    app: &adw::Application,
+    initial_files: Vec<PathBuf>,
+    settings: Rc<RefCell<Settings>>,
+    log_handle: Option<LogHandle>,
+    queue_cb_slot: &FileQueueCallback,
+) {
     install_theme();
 
     let rt = Arc::new(
@@ -539,6 +560,10 @@ fn build_ui(app: &adw::Application) {
         .and_then(|dir| HistoryStore::load(dir).ok())
         .unwrap_or_default();
 
+    let initial_save_dir = settings.borrow().effective_save_dir();
+    let initial_conflict = settings.borrow().conflict_policy;
+    let initial_pin = settings.borrow().pinned_interface.clone();
+
     let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
     let state = Rc::new(RefCell::new(SharedState {
         rt,
@@ -546,10 +571,10 @@ fn build_ui(app: &adw::Application) {
         data_dir: d_dir,
         peers,
         history,
-        selected_files: Vec::new(),
-        pinned_interface: None,
-        save_dir: default_save_dir(),
-        conflict_policy: ConflictPolicy::AutoRename,
+        selected_files: initial_files,
+        pinned_interface: initial_pin,
+        save_dir: initial_save_dir,
+        conflict_policy: initial_conflict,
         server: Some(Arc::new(TokioMutex::new(None))),
         ui_tx,
         sending: false,
@@ -618,7 +643,7 @@ fn build_ui(app: &adw::Application) {
     let files_list = gtk4::ListBox::new();
     files_list.add_css_class("boxed-list");
     files_list.set_selection_mode(gtk4::SelectionMode::None);
-    rebuild_selected_files(&files_list, &[]);
+    rebuild_selected_files(&files_list, &state.borrow().selected_files);
     send_card.append(&files_list);
 
     // Target + action row
@@ -750,12 +775,19 @@ fn build_ui(app: &adw::Application) {
     let conflict_row = adw::ComboRow::builder()
         .title("File Conflict Policy")
         .model(&conflict_model)
-        .selected(0)
+        .selected(conflict_to_index(settings.borrow().conflict_policy))
         .build();
     {
         let st = state.clone();
+        let s = settings.clone();
         conflict_row.connect_selected_notify(move |row| {
-            st.borrow_mut().conflict_policy = conflict_from_index(row.selected());
+            let pol = conflict_from_index(row.selected());
+            st.borrow_mut().conflict_policy = pol;
+            let mut g = s.borrow_mut();
+            g.conflict_policy = pol;
+            if let Some(cfg) = config_dir() {
+                let _ = g.save(&cfg);
+            }
         });
     }
     controls.append(&conflict_row);
@@ -763,15 +795,35 @@ fn build_ui(app: &adw::Application) {
     let auto_accept_row = adw::SwitchRow::builder()
         .title("Auto-accept all senders")
         .subtitle("Trusted peers with auto-accept are always accepted over mTLS")
-        .active(true)
+        .active(settings.borrow().auto_accept_all)
         .build();
+    {
+        let s = settings.clone();
+        auto_accept_row.connect_active_notify(move |row| {
+            let mut g = s.borrow_mut();
+            g.auto_accept_all = row.is_active();
+            if let Some(cfg) = config_dir() {
+                let _ = g.save(&cfg);
+            }
+        });
+    }
     controls.append(&auto_accept_row);
 
     let http_mode_row = adw::SwitchRow::builder()
         .title("Plain HTTP mode")
         .subtitle("Off uses HTTPS/mTLS with SHA-256 pinning")
-        .active(false)
+        .active(settings.borrow().plain_http)
         .build();
+    {
+        let s = settings.clone();
+        http_mode_row.connect_active_notify(move |row| {
+            let mut g = s.borrow_mut();
+            g.plain_http = row.is_active();
+            if let Some(cfg) = config_dir() {
+                let _ = g.save(&cfg);
+            }
+        });
+    }
     controls.append(&http_mode_row);
 
     recv_card.append(&controls);
@@ -846,7 +898,7 @@ fn build_ui(app: &adw::Application) {
         "network-workgroup-symbolic",
     );
 
-    // ---------- HEADER & WINDOW ----------
+    // ---------- HEADER, UPDATE BANNER & WINDOW ----------
     let switcher_title = adw::ViewSwitcher::builder()
         .stack(&stack)
         .policy(adw::ViewSwitcherPolicy::Wide)
@@ -854,18 +906,156 @@ fn build_ui(app: &adw::Application) {
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&switcher_title));
 
+    let update_banner = adw::Banner::new("");
+    update_banner.set_button_label(Some("View / Update"));
+    update_banner.set_revealed(false);
+
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
+    toolbar.add_top_bar(&update_banner);
     toolbar.set_content(Some(&stack));
     toast_overlay.set_child(Some(&toolbar));
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title(format!("{SHORT_NAME} — {FULL_NAME}"))
-        .default_width(900)
-        .default_height(660)
+        .default_width(940)
+        .default_height(680)
         .content(&toast_overlay)
         .build();
+
+    let latest_release_slot: Rc<RefCell<Option<ReleaseInfo>>> = Rc::new(RefCell::new(None));
+    let trigger_update_check: Rc<dyn Fn(bool)> = {
+        let st = state.clone();
+        let s = settings.clone();
+        let ov = toast_overlay.clone();
+        Rc::new(move |manual: bool| {
+            let Some(c_dir) = cache_dir() else {
+                if manual {
+                    show_toast(&ov, "Cache directory unavailable");
+                }
+                return;
+            };
+            let (rt, tx) = {
+                let g = st.borrow();
+                (g.rt.clone(), g.ui_tx.clone())
+            };
+            let skipped = if manual {
+                None
+            } else {
+                s.borrow().skipped_version.clone()
+            };
+            if manual {
+                show_toast(&ov, "Checking GitHub Releases…");
+            }
+            rt.spawn(async move {
+                let res = check_for_update(
+                    env!("CARGO_PKG_VERSION"),
+                    &c_dir,
+                    skipped.as_deref(),
+                    manual,
+                )
+                .await
+                .map_err(|e| e.to_string());
+                let _ = tx.send(UiEvent::UpdateCheckFinished {
+                    manual,
+                    result: res,
+                });
+            });
+        })
+    };
+
+    {
+        let rel_slot = latest_release_slot.clone();
+        let banner = update_banner.clone();
+        let ov = toast_overlay.clone();
+        let s = settings.clone();
+        let win = window.clone();
+        update_banner.connect_button_clicked(move |_| {
+            let Some(rel) = rel_slot.borrow().clone() else {
+                return;
+            };
+            let kind = detect_install_kind();
+            let guidance = upgrade_guidance(&kind, &rel.html_url);
+            let dialog = adw::MessageDialog::builder()
+                .transient_for(&win)
+                .modal(true)
+                .heading(format!("SFF {} Available", rel.tag_name))
+                .body(format!("{guidance}\n\nRelease: {}", rel.html_url))
+                .build();
+            dialog.add_response("later", "Later");
+            dialog.add_response("skip", "Skip Version");
+            dialog.add_response("open", "Open Release Page");
+            dialog.set_response_appearance("open", adw::ResponseAppearance::Suggested);
+            let rel_url = rel.html_url.clone();
+            let rel_tag = rel.tag_name.clone();
+            let s2 = s.clone();
+            let b2 = banner.clone();
+            let ov2 = ov.clone();
+            dialog.connect_response(None, move |_, resp| match resp {
+                "open" => {
+                    let _ = std::process::Command::new("xdg-open").arg(&rel_url).spawn();
+                }
+                "skip" => {
+                    let mut g = s2.borrow_mut();
+                    g.skipped_version = Some(rel_tag.clone());
+                    if let Some(cfg) = config_dir() {
+                        let _ = g.save(&cfg);
+                    }
+                    b2.set_revealed(false);
+                    show_toast(&ov2, &format!("Skipped {rel_tag}"));
+                }
+                _ => {}
+            });
+            dialog.present();
+        });
+    }
+
+    // ---------- SETTINGS TAB (5th tab, Idea 3) ----------
+    let on_check_manual = {
+        let f = trigger_update_check.clone();
+        Rc::new(move || f(true))
+    };
+    let on_settings_changed = Rc::new(|_s: &Settings| {});
+    let settings_page = settings_page::build_settings_page(
+        &window,
+        &toast_overlay,
+        settings.clone(),
+        log_handle,
+        on_check_manual,
+        on_settings_changed,
+    );
+    stack.add_titled_with_icon(
+        &settings_page.widget,
+        Some("settings"),
+        "Settings",
+        "emblem-system-symbolic",
+    );
+
+    // Expose callback so subsequent `connect_open` calls queue files into the open window.
+    {
+        let st_q = state.clone();
+        let fl_q = files_list.clone();
+        let stk_q = stack.clone();
+        let ov_q = toast_overlay.clone();
+        let win_q = window.clone();
+        *queue_cb_slot.borrow_mut() = Some(Rc::new(move |paths: Vec<PathBuf>| {
+            let mut added = 0usize;
+            let mut guard = st_q.borrow_mut();
+            for p in paths {
+                if p.is_file() && !guard.selected_files.contains(&p) {
+                    guard.selected_files.push(p);
+                    added += 1;
+                }
+            }
+            rebuild_selected_files(&fl_q, &guard.selected_files);
+            stk_q.set_visible_child_name("send");
+            win_q.present();
+            if added > 0 {
+                show_toast(&ov_q, &format!("Queued {added} file(s) from launcher"));
+            }
+        }));
+    }
 
     // ---------- BUTTON HANDLERS ----------
     {
@@ -1291,6 +1481,7 @@ fn build_ui(app: &adw::Application) {
     let rl_pump = recent_list.clone();
     let hl_pump = hist_list.clone();
     let se_pump = search_entry.clone();
+    let settings_pump = settings.clone();
     let received_any = Rc::new(RefCell::new(false));
 
     glib::timeout_add_local(Duration::from_millis(80), move || {
@@ -1460,10 +1651,50 @@ fn build_ui(app: &adw::Application) {
                     let _ = guard.history.save();
                     rebuild_history_rows(&hl_pump, &guard.history, &se_pump.text());
                 }
+                UiEvent::UpdateCheckFinished { manual, result } => match result {
+                    Ok(UpdateStatus::UpdateAvailable { release, .. }) => {
+                        let tag = release.tag_name.clone();
+                        *latest_release_slot.borrow_mut() = Some(release);
+                        update_banner.set_title(&format!("New SFF release available: {tag}"));
+                        update_banner.set_revealed(true);
+                        if settings_pump.borrow().desktop_notifications {
+                            send_desktop_notification(
+                                &app_pump,
+                                "SFF Update Available",
+                                &format!("Version {tag} is available on GitHub."),
+                            );
+                        }
+                    }
+                    Ok(UpdateStatus::UpToDate { current }) => {
+                        if manual {
+                            show_toast(&ov_pump, &format!("SFF {current} is up to date"));
+                        }
+                    }
+                    Ok(UpdateStatus::NoReleasesPublished) => {
+                        if manual {
+                            show_toast(&ov_pump, "No published GitHub releases yet");
+                        }
+                    }
+                    Ok(UpdateStatus::Skipped { tag, .. }) => {
+                        if manual {
+                            show_toast(&ov_pump, &format!("Latest release {tag} is skipped"));
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            show_toast(&ov_pump, &format!("Update check failed: {err}"));
+                        }
+                    }
+                },
             }
         }
         glib::ControlFlow::Continue
     });
+
+    // Non-blocking startup update check (24h cooldown enforced in updater).
+    if settings.borrow().auto_check_updates {
+        trigger_update_check(false);
+    }
 
     // Gracefully stop listener if window closes.
     let st_close = state.clone();
@@ -1490,9 +1721,56 @@ fn build_ui(app: &adw::Application) {
 }
 
 fn main() -> glib::ExitCode {
+    let settings_val = config_dir()
+        .map(|d| Settings::load(&d))
+        .unwrap_or_default();
+    let log_handle = default_log_dir().map(|dir| {
+        let (layer, handle) = SffLogLayer::new(
+            dir,
+            settings_val.error_logging_enabled,
+            settings_val.redact_network_details,
+        );
+        let _ = tracing_subscriber::registry().with(layer).try_init();
+        handle
+    });
+    let settings = Rc::new(RefCell::new(settings_val));
+    let queue_cb_slot: FileQueueCallback = Rc::new(RefCell::new(None));
+
     let app = adw::Application::builder()
         .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
-    app.connect_activate(build_ui);
+
+    {
+        let s = settings.clone();
+        let lh = log_handle.clone();
+        let q = queue_cb_slot.clone();
+        app.connect_activate(move |app| {
+            if let Some(win) = app.active_window() {
+                win.present();
+            } else {
+                build_ui(app, Vec::new(), s.clone(), lh.clone(), &q);
+            }
+        });
+    }
+
+    {
+        let s = settings.clone();
+        let lh = log_handle.clone();
+        let q = queue_cb_slot.clone();
+        app.connect_open(move |app, files, _| {
+            let paths: Vec<PathBuf> = files
+                .iter()
+                .filter_map(|f| f.path())
+                .filter(|p| p.is_file())
+                .collect();
+            if let Some(cb) = q.borrow().as_ref() {
+                cb(paths);
+            } else {
+                build_ui(app, paths, s.clone(), lh.clone(), &q);
+            }
+        });
+    }
+
     app.run()
 }

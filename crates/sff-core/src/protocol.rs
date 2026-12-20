@@ -769,7 +769,7 @@ pub async fn start_receive_server(
                                 accepted_ids.insert(file_id.clone());
                             }
                             Err(err) => {
-                                tracing::warn!("Failed to resolve destination for {safe_name}: {err}");
+                                tracing::warn!("Failed to resolve destination path (error kind: {:?})", err.kind());
                             }
                         }
                     }
@@ -832,8 +832,8 @@ pub async fn start_receive_server(
                                 let _ = prog_task.await;
                                 if let Err(err) = finalize_part(&part_path, &final_dest).await {
                                     tracing::error!(
-                                        "Failed to finalize {}: {err}",
-                                        final_dest.display()
+                                        "Failed to finalize received file (error kind: {:?})",
+                                        err.kind()
                                     );
                                     return;
                                 }
@@ -862,7 +862,7 @@ pub async fn start_receive_server(
                             }
                             Ok(Err(err)) => {
                                 prog_task.abort();
-                                tracing::warn!("Upload failed ({file_name}): {err}");
+                                tracing::warn!("Upload failed: {err}");
                                 let _ = tokio::fs::remove_file(&part_path).await;
                             }
                             Err(_) => {

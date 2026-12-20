@@ -1,5 +1,5 @@
 Name:           sff
-Version:        0.6.0
+Version:        0.7.0
 Release:        1%{?dist}
 Summary:        Somewhat Fucking Fast — native serverless LAN file transfers
 License:        Apache-2.0
@@ -60,6 +60,8 @@ install -Dm0755 packaging/nautilus-send-with-sff.sh \
 %{_datadir}/nautilus/scripts/Send with SFF
 
 %changelog
+* Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.7.0-1
+- Add SHA-256 verified update checker & prompt, universal DE/distro auto-detection (Fedora, CachyOS, GNOME, KDE, COSMIC), file-arg preloading in sff-gui, persistent Settings tab, system info, redacted WARN/ERROR logging, and bug report preview
 * Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.6.0-1
 - Milestone 5: GitHub Actions CI, release workflows, Flatpak/RPM/AppImage packaging, and clippy fixes
 * Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.5.0-1

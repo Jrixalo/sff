@@ -2,10 +2,13 @@
 
 All notable changes to **Somewhat Fucking Fast (SFF)** are documented here. Versions map one-to-one to the project milestones in git history.
 
-## [Unreleased]
+## [0.7.0] — 2026-12-20 *(Updates, Universal Installer, Settings & Privacy-Safe Diagnostics)*
+- **Updates (`updater.rs`, `sff update`, GUI banner):** Checks GitHub Releases once every 24 hours (with `404` handled cleanly, `Skip Version`, and disable toggle), verifies downloads strictly against `SHA256SUMS.txt` using `ring` + `webpki-roots` TLS (no `aws-lc-sys` / `cmake`), atomically replaces `~/.local/bin/sff`, and shows package-manager guidance for RPM, `pacman`, Flatpak, and AppImage.
+- **Universal Installer & DE Detection (`env_detect.rs`, `install.sh`, `sff install-desktop`):** Auto-detects Fedora (including `/run/ostree-booted` Atomic/immutable), CachyOS/Arch, GNOME, KDE Plasma, COSMIC, headless sessions, and file managers (`nautilus`, `dolphin`, `cosmic-files`). Honors `XDG_DATA_HOME` / `XDG_CONFIG_HOME`, prefers SHA-256-verified prebuilt `--cli-only` release tarballs with source fallback, writes `install.json`, adds `StartupWMClass=io.github.jrixalo.sff`, and enables `HANDLES_OPEN` / `connect_open` so `sff-gui file1 file2` pre-loads the Send queue.
+- **Settings, System Info, Logging & Bug Reports (`settings.rs`, `logging.rs`, `sysinfo.rs`, `bug_report.rs`, 5th `Settings` tab):** Persistent `~/.config/sff/settings.json`; rotated `WARN`/`ERROR`-only logger stripping user files, paths, `.sff.part` names, PINs, and (by default) LAN IPs and peer aliases; scrubbed existing `protocol.rs` warn/error calls; added `sff sysinfo`, `sff logs`, and `sff bug-report`; added a redacted Markdown bug report preview with Copy, Save `.md`, and Open GitHub Issue.
 - Added cross-distro `install.sh` for Fedora (`dnf`) and CachyOS / Arch (`pacman`) with `--cli-only`, `--prefix`, `--enable-service`, `--skip-deps`, and `--uninstall`.
-- Added native Arch / CachyOS `packaging/PKGBUILD` (`0.6.0`).
-- Streamlined `README.md` into an official app landing page with concise copy-paste installation and collapsible CLI reference.
+- Added native Arch / CachyOS `packaging/PKGBUILD`.
+- Tests expanded to **`33/33` passing** with zero Clippy warnings (`--no-deps -D warnings`).
 
 ## [0.6.0] — 2026-12-20 *(Milestone 5 — CI & Packaging)*
 - Added GitHub Actions CI (`.github/workflows/ci.yml`) running `clippy --no-deps -D warnings`, tests, and release builds on Ubuntu 24.04.

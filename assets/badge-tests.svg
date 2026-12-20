@@ -4,5 +4,5 @@
   <circle cx="15" cy="14" r="3.4" fill="#C45C54"/>
   <text x="26" y="17.8" fill="#B5A794" font-family="Georgia, 'Iowan Old Style', serif" font-size="11" font-style="italic">tests</text>
   <line x1="66" y1="7" x2="66" y2="21" stroke="#F5EBDC" stroke-opacity="0.14"/>
-  <text x="76" y="17.6" fill="#F3EBDD" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600">22/22 pass</text>
+  <text x="76" y="17.6" fill="#F3EBDD" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600">33/33 pass</text>
 </svg>

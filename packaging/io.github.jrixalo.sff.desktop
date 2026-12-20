@@ -7,4 +7,5 @@ Exec=sff-gui %U
 Icon=io.github.jrixalo.sff
 Terminal=false
 Categories=Network;FileTransfer;Utility;
+StartupWMClass=io.github.jrixalo.sff
 StartupNotify=true

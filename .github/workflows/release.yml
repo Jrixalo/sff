@@ -136,7 +136,7 @@ jobs:
       - name: Build AppImage
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          [[ "$VERSION" =~ ^[0-9] ]] || VERSION="0.6.0"
+          [[ "$VERSION" =~ ^[0-9] ]] || VERSION="0.7.0"
           SFF_VERSION="$VERSION" ./packaging/build-appimage.sh dist
 
       - uses: actions/upload-artifact@v4
