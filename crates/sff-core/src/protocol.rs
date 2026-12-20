@@ -26,9 +26,75 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+
+/// Maximum concurrent outgoing discovery probe tasks spawned from UDP multicast announcements.
+const MAX_CONCURRENT_DISCOVERY_PROBES: usize = 16;
+
+/// Maximum distinct `(ip, port)` endpoints probed during a single `discover_peers_v2` scan.
+const MAX_DISCOVERY_PROBES_PER_SCAN: usize = 256;
+
+/// Maximum tracked entries in the long-lived receive-server probe deduplication table.
+const MAX_PROBE_DEDUP_ENTRIES: usize = 1024;
+
+/// Minimum cooldown between probes to the same `(ip, port)` in the receive-server multicast loop.
+const RECEIVE_PROBE_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct ProbeDeduplicator {
+    cooldown: Duration,
+    max_entries: usize,
+    in_flight: HashSet<(String, u16)>,
+    last_completed: HashMap<(String, u16), Instant>,
+}
+
+impl ProbeDeduplicator {
+    fn new(cooldown: Duration, max_entries: usize) -> Self {
+        Self {
+            cooldown,
+            max_entries: max_entries.max(1),
+            in_flight: HashSet::new(),
+            last_completed: HashMap::new(),
+        }
+    }
+
+    /// Attempt to reserve a probe for `(ip, port)` at `now`.
+    /// Returns `false` if already in-flight, within cooldown, or table capacity is saturated.
+    fn try_begin_at(&mut self, ip: String, port: u16, now: Instant) -> bool {
+        let key = (ip, port);
+        if self.in_flight.contains(&key) {
+            return false;
+        }
+        if let Some(&done_at) = self.last_completed.get(&key)
+            && now.duration_since(done_at) < self.cooldown
+        {
+            return false;
+        }
+        if self.in_flight.len() + self.last_completed.len() >= self.max_entries {
+            self.last_completed
+                .retain(|_, &mut done_at| now.duration_since(done_at) < self.cooldown);
+            if self.in_flight.len() + self.last_completed.len() >= self.max_entries {
+                return false;
+            }
+        }
+        self.in_flight.insert(key);
+        true
+    }
+
+    fn finish_at(&mut self, ip: &str, port: u16, now: Instant) {
+        let key = (ip.to_string(), port);
+        self.in_flight.remove(&key);
+        if self.last_completed.len() >= self.max_entries {
+            self.last_completed
+                .retain(|_, &mut done_at| now.duration_since(done_at) < self.cooldown);
+        }
+        if self.last_completed.len() < self.max_entries {
+            self.last_completed.insert(key, now);
+        }
+    }
+}
 
 /// Build an [`InterfaceFilter`] that either pins strictly to `pin_interface`
 /// or excludes virtual/container/VM bridges by default.
@@ -287,7 +353,8 @@ pub async fn probe_peer(
 }
 
 /// Run UDP multicast (`224.0.0.167:53317` + IPv6 `ff12::fd3a:e420`) discovery for `duration`,
-/// answering announcements via HTTP/HTTPS register and saving peers into `store`.
+/// accepting both LocalSend v2.2 HTTP/HTTPS `/api/localsend/v2/register` callbacks and UDP
+/// multicast announcements/responses, and saving peers into `store`.
 pub async fn discover_peers_v2(
     identity: &DeviceIdentity,
     port: u16,
@@ -301,38 +368,146 @@ pub async fn discover_peers_v2(
     let (event_tx, mut event_rx) = mpsc::channel(64);
     let (stop_tx, stop_rx) = oneshot::channel();
 
+    // Start a temporary local Protocol v2.2 HTTP/HTTPS register listener so standard LocalSend
+    // and SFF servers can answer our UDP multicast announcement directly via POST /register.
+    // Prefer `port` (so firewalls allowing only 53317/tcp pass replies), falling back to port 0
+    // when `port` is already held locally (e.g. by an active `sff serve` or `sff-gui` Receive).
+    let (reg_tx, mut reg_rx) = mpsc::channel(64);
+    let (stop_reg_tx, stop_reg_rx) = oneshot::channel();
+    let tls_opt = match protocol {
+        ProtocolType::Https => Some(TlsConfig {
+            cert: identity.certificate_pem.clone(),
+            private_key: identity.private_key_pem.clone(),
+        }),
+        ProtocolType::Http => None,
+    };
+    let try_reg_server = async |bind_port: u16,
+                                tx: mpsc::Sender<ServerEventV2>,
+                                stop: oneshot::Receiver<()>| {
+        start_with_port(
+            bind_port,
+            tls_opt.clone(),
+            identity.to_client_info(),
+            None,
+            Some(ServerConfigV2 {
+                pin: None,
+                verify_checksums: true,
+                event_tx: tx,
+            }),
+            WebConfig::default(),
+            stop,
+        )
+        .await
+    };
+
+    let (reg_handle, stop_reg_tx_opt, reply_port) = match try_reg_server(port, reg_tx.clone(), stop_reg_rx).await {
+        Ok(h) => {
+            let p = h.port();
+            (Some(h), Some(stop_reg_tx), p)
+        }
+        Err(_) => {
+            let (stop_eph_tx, stop_eph_rx) = oneshot::channel();
+            match try_reg_server(0, reg_tx, stop_eph_rx).await {
+                Ok(h) => {
+                    let p = h.port();
+                    (Some(h), Some(stop_eph_tx), p)
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "Could not start temporary discovery register listener ({err:#}); using UDP multicast only"
+                    );
+                    (None, None, port)
+                }
+            }
+        }
+    };
+
     let mc = start_multicast(
         MulticastConfig {
             group: DEFAULT_MULTICAST_GROUP,
             group_v6: Some(DEFAULT_MULTICAST_GROUP_V6),
             port,
             interface_filter,
-            device: identity.to_multicast_device(port, protocol, false),
+            device: identity.to_multicast_device(reply_port, protocol, false),
             event_tx,
         },
         stop_rx,
     )
     .await?;
 
-    let announce_task = tokio::spawn({
-        let mc_ref = Arc::new(mc);
-        let mc_announce = mc_ref.clone();
-        let h = tokio::spawn(async move {
-            mc_announce.announce().await;
-        });
-        async move {
-            let _ = h.await;
-            mc_ref
-        }
+    let mc_ref = Arc::new(mc);
+    let mc_announce = mc_ref.clone();
+    let announce_task = tokio::spawn(async move {
+        mc_announce.announce().await;
     });
 
-    let mut discovered = Vec::new();
+    let (probe_tx, mut probe_rx) = mpsc::channel::<(PeerRecord, bool)>(64);
+    let mut probe_tasks = tokio::task::JoinSet::new();
+    let probe_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_DISCOVERY_PROBES));
+    let mut seen_probes: HashSet<(String, u16)> = HashSet::new();
+    let mut found_map: HashMap<String, (PeerRecord, bool)> = HashMap::new();
+
+    let record_peer = |store: &mut PeerStore,
+                       found_map: &mut HashMap<String, (PeerRecord, bool)>,
+                       rec: PeerRecord,
+                       verified: bool| {
+        store.upsert_with_verification(rec.clone(), verified);
+        let key = rec
+            .fingerprint
+            .as_deref()
+            .filter(|f| !f.is_empty())
+            .map(|f| f.to_ascii_uppercase())
+            .unwrap_or_else(|| format!("{}:{}", rec.ip, rec.port));
+        let replace = match found_map.get(&key) {
+            None => true,
+            Some((_, prev_verified)) => verified || !*prev_verified,
+        };
+        if replace {
+            found_map.insert(key, (rec, verified));
+        }
+    };
+
     let deadline = tokio::time::Instant::now() + duration;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
+            _ = probe_tasks.join_next(), if !probe_tasks.is_empty() => {}
+            Some((rec, verified)) = probe_rx.recv() => {
+                record_peer(store, &mut found_map, rec, verified);
+            }
+            Some(srv_evt) = reg_rx.recv() => {
+                match srv_evt {
+                    ServerEventV2::Register { ip, info, fingerprint_verified } => {
+                        if info.fingerprint.eq_ignore_ascii_case(&identity.fingerprint) {
+                            continue;
+                        }
+                        let rec = PeerRecord {
+                            alias: info.alias,
+                            fingerprint: if info.fingerprint.is_empty() {
+                                None
+                            } else {
+                                Some(info.fingerprint.to_uppercase())
+                            },
+                            ip: ip.to_string(),
+                            port: info.port,
+                            protocol: info.protocol,
+                            device_model: info.device_model,
+                            pinned: false,
+                            trusted: false,
+                            auto_accept: false,
+                            save_dir: None,
+                            last_seen_unix: now_unix(),
+                        };
+                        record_peer(store, &mut found_map, rec, fingerprint_verified);
+                    }
+                    ServerEventV2::PrepareUpload { decision_tx, .. } => {
+                        let _ = decision_tx.send(PrepareUploadDecisionV2::Decline);
+                    }
+                    _ => {}
+                }
+            }
             evt = event_rx.recv() => match evt {
-                Some(MulticastEvent::Discovered { ip, scope_id, message }) => {
+                Some(MulticastEvent::Discovered { ip, scope_id, message, .. }) => {
                     if message.fingerprint.eq_ignore_ascii_case(&identity.fingerprint) {
                         continue;
                     }
@@ -342,41 +517,57 @@ pub async fn discover_peers_v2(
                         }
                         _ => ip.to_string(),
                     };
-                    let (rec, verified) = match probe_peer_verified(
-                        identity,
-                        &ip_str,
-                        message.port,
-                        message.protocol,
-                        http_fallback,
-                        Duration::from_secs(3),
-                        port,
-                    )
-                    .await
+                    if seen_probes.len() >= MAX_DISCOVERY_PROBES_PER_SCAN
+                        || !seen_probes.insert((ip_str.clone(), message.port))
                     {
-                        Ok(pair) => pair,
-                        Err(_) => (
-                            PeerRecord {
-                                alias: message.alias,
-                                fingerprint: if message.fingerprint.is_empty() {
-                                    None
-                                } else {
-                                    Some(message.fingerprint.to_uppercase())
-                                },
-                                ip: ip_str,
-                                port: message.port,
-                                protocol: message.protocol,
-                                device_model: message.device_model,
-                                pinned: false,
-                                trusted: false,
-                                auto_accept: false,
-                                save_dir: None,
-                                last_seen_unix: now_unix(),
-                            },
-                            false,
-                        ),
+                        continue;
+                    }
+                    let Ok(permit) = probe_limit.clone().try_acquire_owned() else {
+                        tracing::debug!(
+                            "Discovery probe concurrency cap reached; skipping {ip_str}:{}",
+                            message.port
+                        );
+                        continue;
                     };
-                    store.upsert_with_verification(rec.clone(), verified);
-                    discovered.push(rec);
+                    let id_c = identity.clone();
+                    let tx_c = probe_tx.clone();
+                    probe_tasks.spawn(async move {
+                        let _permit = permit;
+                        let pair = match probe_peer_verified(
+                            &id_c,
+                            &ip_str,
+                            message.port,
+                            message.protocol,
+                            http_fallback,
+                            Duration::from_millis(1500),
+                            reply_port,
+                        )
+                        .await
+                        {
+                            Ok(pair) => pair,
+                            Err(_) => (
+                                PeerRecord {
+                                    alias: message.alias,
+                                    fingerprint: if message.fingerprint.is_empty() {
+                                        None
+                                    } else {
+                                        Some(message.fingerprint.to_uppercase())
+                                    },
+                                    ip: ip_str,
+                                    port: message.port,
+                                    protocol: message.protocol,
+                                    device_model: message.device_model,
+                                    pinned: false,
+                                    trusted: false,
+                                    auto_accept: false,
+                                    save_dir: None,
+                                    last_seen_unix: now_unix(),
+                                },
+                                false,
+                            ),
+                        };
+                        let _ = tx_c.send(pair).await;
+                    });
                 }
                 Some(MulticastEvent::SocketsFailed) | None => break,
             }
@@ -384,8 +575,26 @@ pub async fn discover_peers_v2(
     }
 
     let _ = stop_tx.send(());
-    let mc = announce_task.await?;
-    mc.wait_stopped().await;
+    announce_task.abort();
+    let _ = announce_task.await;
+    mc_ref.wait_stopped().await;
+
+    if let Some(tx) = stop_reg_tx_opt {
+        let _ = tx.send(());
+    }
+    if let Some(h) = reg_handle {
+        h.wait_stopped().await;
+    }
+
+    // Drain any in-flight probes that already completed before cancelling stragglers.
+    probe_tasks.abort_all();
+    while probe_tasks.join_next().await.is_some() {}
+    while let Ok((rec, verified)) = probe_rx.try_recv() {
+        record_peer(store, &mut found_map, rec, verified);
+    }
+
+    let mut discovered: Vec<PeerRecord> = found_map.into_values().map(|(r, _)| r).collect();
+    discovered.sort_by(|a, b| a.alias.cmp(&b.alias).then_with(|| a.ip.cmp(&b.ip)));
     Ok(discovered)
 }
 
@@ -731,11 +940,12 @@ pub struct ReceivedFile {
 
 pub struct RunningReceiveServer {
     pub handle: ServerHandle,
-    pub multicast: Option<MulticastHandle>,
+    pub multicast: Option<Arc<MulticastHandle>>,
     pub port: u16,
     pub protocol: ProtocolType,
     stop_http_tx: Option<oneshot::Sender<()>>,
     stop_mc_tx: Option<oneshot::Sender<()>>,
+    mc_task: Option<tokio::task::JoinHandle<()>>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     failure_rx: Option<oneshot::Receiver<String>>,
 }
@@ -760,6 +970,10 @@ impl RunningReceiveServer {
         }
         if let Some(mc) = self.multicast.take() {
             mc.wait_stopped().await;
+        }
+        if let Some(task) = self.mc_task.take() {
+            task.abort();
+            let _ = task.await;
         }
         self.handle.wait_stopped().await;
         drop(self.handle);
@@ -838,6 +1052,30 @@ pub async fn start_receive_server_with_approval_and_timeout(
     approval_tx: Option<mpsc::Sender<IncomingTransferPrompt>>,
     approval_timeout: Duration,
 ) -> Result<RunningReceiveServer> {
+    start_receive_server_full(
+        identity,
+        opts,
+        crate::identity::DEFAULT_PORT,
+        peer_store,
+        received_tx,
+        approval_tx,
+        approval_timeout,
+    )
+    .await
+}
+
+/// Full receive server starter allowing an explicit UDP multicast discovery port
+/// (defaults to `53317` via [`start_receive_server_with_approval_and_timeout`], while
+/// advertising the HTTP server's actual bound port in the LocalSend v2.2 payload).
+pub async fn start_receive_server_full(
+    identity: Arc<DeviceIdentity>,
+    opts: ReceiveServerOptions,
+    multicast_port: u16,
+    peer_store: Option<Arc<Mutex<PeerStore>>>,
+    received_tx: Option<mpsc::Sender<ReceivedFile>>,
+    approval_tx: Option<mpsc::Sender<IncomingTransferPrompt>>,
+    approval_timeout: Duration,
+) -> Result<RunningReceiveServer> {
     tokio::fs::create_dir_all(&opts.save_dir)
         .await
         .with_context(|| format!("failed to create save dir {}", opts.save_dir.display()))?;
@@ -869,7 +1107,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
     .await?;
     let bound_port = handle.port();
 
-    let (multicast, stop_mc_tx) = if opts.enable_multicast {
+    let (multicast, stop_mc_tx, mc_task) = if opts.enable_multicast {
         let interface_filter = build_interface_filter(opts.pin_interface.as_deref())?;
         let (mc_tx, mut mc_rx) = mpsc::channel(64);
         let (stop_mc_tx, stop_mc_rx) = oneshot::channel();
@@ -877,7 +1115,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
             MulticastConfig {
                 group: DEFAULT_MULTICAST_GROUP,
                 group_v6: Some(DEFAULT_MULTICAST_GROUP_V6),
-                port: bound_port,
+                port: multicast_port,
                 interface_filter,
                 device: identity.to_multicast_device(bound_port, opts.protocol, false),
                 event_tx: mc_tx,
@@ -887,61 +1125,127 @@ pub async fn start_receive_server_with_approval_and_timeout(
         .await
         {
             Ok(mc) => {
+                let mc = Arc::new(mc);
+                let mc_startup = mc.clone();
                 let mc_id = identity.clone();
                 let mc_store = peer_store.clone();
-                let mc_proto = opts.protocol;
-                tokio::spawn(async move {
-                    while let Some(evt) = mc_rx.recv().await {
-                        if let MulticastEvent::Discovered {
-                            ip,
-                            scope_id,
-                            message,
-                        } = evt
-                        {
-                            if message.fingerprint.eq_ignore_ascii_case(&mc_id.fingerprint) {
-                                continue;
-                            }
-                            let ip_str = match (ip, scope_id) {
-                                (IpAddr::V6(v6), Some(scope)) if v6.is_unicast_link_local() => {
-                                    format!("{v6}%{scope}")
-                                }
-                                _ => ip.to_string(),
-                            };
-                            if let Ok((rec, verified)) = probe_peer_verified(
-                                &mc_id,
-                                &ip_str,
-                                message.port,
-                                message.protocol,
-                                false,
-                                Duration::from_secs(3),
-                                bound_port,
-                            )
-                            .await
-                            {
-                                tracing::info!("Discovered peer {} ({}:{})", rec.alias, rec.ip, rec.port);
-                                if let Some(store) = &mc_store {
-                                    let snap = {
-                                        let mut guard = store.lock().await;
-                                        guard.upsert_with_verification(rec, verified);
-                                        guard.snapshot_for_save().ok().flatten()
+                let mc_reply = mc.clone();
+                let mc_task = tokio::spawn(async move {
+                    let mut probe_tasks = tokio::task::JoinSet::new();
+                    let probe_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_DISCOVERY_PROBES));
+                    let dedup = Arc::new(StdMutex::new(ProbeDeduplicator::new(
+                        RECEIVE_PROBE_COOLDOWN,
+                        MAX_PROBE_DEDUP_ENTRIES,
+                    )));
+
+                    // Announce this server on startup so existing LAN peers discover it immediately.
+                    probe_tasks.spawn(async move {
+                        mc_startup.announce().await;
+                    });
+
+                    loop {
+                        tokio::select! {
+                            _ = probe_tasks.join_next(), if !probe_tasks.is_empty() => {}
+                            evt = mc_rx.recv() => {
+                                let Some(evt) = evt else { break; };
+                                if let MulticastEvent::Discovered {
+                                    ip,
+                                    scope_id,
+                                    message,
+                                    announce,
+                                } = evt
+                                {
+                                    if message.fingerprint.eq_ignore_ascii_case(&mc_id.fingerprint) {
+                                        continue;
+                                    }
+                                    let ip_str = match (ip, scope_id) {
+                                        (IpAddr::V6(v6), Some(scope)) if v6.is_unicast_link_local() => {
+                                            format!("{v6}%{scope}")
+                                        }
+                                        _ => ip.to_string(),
                                     };
-                                    let _ = PeerStore::persist_snapshot(snap).await;
+                                    let allowed = dedup
+                                        .lock()
+                                        .unwrap()
+                                        .try_begin_at(ip_str.clone(), message.port, Instant::now());
+                                    if !allowed {
+                                        continue;
+                                    }
+                                    let Ok(permit) = probe_limit.clone().try_acquire_owned() else {
+                                        dedup
+                                            .lock()
+                                            .unwrap()
+                                            .finish_at(&ip_str, message.port, Instant::now());
+                                        tracing::debug!(
+                                            "Receive multicast probe concurrency cap reached; dropping {ip_str}:{}",
+                                            message.port
+                                        );
+                                        continue;
+                                    };
+                                    let id_c = mc_id.clone();
+                                    let store_c = mc_store.clone();
+                                    let reply_c = mc_reply.clone();
+                                    let dedup_c = dedup.clone();
+                                    probe_tasks.spawn(async move {
+                                        let _permit = permit;
+                                        match probe_peer_verified(
+                                            &id_c,
+                                            &ip_str,
+                                            message.port,
+                                            message.protocol,
+                                            false,
+                                            Duration::from_secs(2),
+                                            bound_port,
+                                        )
+                                        .await
+                                        {
+                                            Ok((rec, verified)) => {
+                                                tracing::info!(
+                                                    "Discovered peer {} ({}:{})",
+                                                    rec.alias,
+                                                    rec.ip,
+                                                    rec.port
+                                                );
+                                                if let Some(store) = &store_c {
+                                                    let snap = {
+                                                        let mut guard = store.lock().await;
+                                                        guard.upsert_with_verification(rec, verified);
+                                                        guard.snapshot_for_save().ok().flatten()
+                                                    };
+                                                    let _ = PeerStore::persist_snapshot(snap).await;
+                                                }
+                                            }
+                                            Err(_) if announce => {
+                                                // LocalSend v2.2 UDP fallback: when HTTP /register to the
+                                                // announcer fails (e.g. CLI discoverer without an open TCP
+                                                // port or strict inbound firewall), send a one-shot
+                                                // `announce: false` UDP multicast response.
+                                                reply_c.respond().await;
+                                            }
+                                            Err(_) => {}
+                                        }
+                                        dedup_c
+                                            .lock()
+                                            .unwrap()
+                                            .finish_at(&ip_str, message.port, Instant::now());
+                                    });
                                 }
-                            } else {
-                                let _ = mc_proto;
                             }
                         }
                     }
+
+                    probe_tasks.abort_all();
+                    while probe_tasks.join_next().await.is_some() {}
                 });
-                (Some(mc), Some(stop_mc_tx))
+                (Some(mc), Some(stop_mc_tx), Some(mc_task))
             }
             Err(err) => {
                 tracing::warn!("Multicast unavailable ({err:#}); HTTP/HTTPS server still active");
-                (None, None)
+                (None, None, None)
             }
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let save_dir = opts.save_dir.clone();
@@ -1345,6 +1649,7 @@ pub async fn start_receive_server_with_approval_and_timeout(
         protocol: opts.protocol,
         stop_http_tx: Some(stop_http_tx),
         stop_mc_tx,
+        mc_task,
         event_task: Some(event_task),
         failure_rx: Some(failure_rx),
     })
@@ -1503,5 +1808,35 @@ mod tests {
             .to_string();
         assert!(msg409.contains("busy with another transfer session"));
         assert!(msg409.contains("HTTP 409"));
+    }
+
+    #[test]
+    fn probe_deduplicator_enforces_inflight_cooldown_and_capacity_cap() {
+        let mut d = ProbeDeduplicator::new(Duration::from_secs(2), 3);
+        let t0 = Instant::now();
+
+        // First probe accepted; duplicate while in-flight rejected.
+        assert!(d.try_begin_at("192.168.0.10".into(), 53317, t0));
+        assert!(!d.try_begin_at("192.168.0.10".into(), 53317, t0));
+
+        // After completion, duplicate within cooldown rejected; allowed after cooldown.
+        d.finish_at("192.168.0.10", 53317, t0 + Duration::from_millis(50));
+        assert!(!d.try_begin_at(
+            "192.168.0.10".into(),
+            53317,
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(d.try_begin_at(
+            "192.168.0.10".into(),
+            53317,
+            t0 + Duration::from_millis(2100)
+        ));
+        d.finish_at("192.168.0.10", 53317, t0 + Duration::from_millis(2100));
+
+        // Capacity cap bounds table growth under spoofed floods.
+        let t1 = t0 + Duration::from_millis(2100);
+        assert!(d.try_begin_at("192.168.0.11".into(), 53317, t1));
+        assert!(d.try_begin_at("192.168.0.12".into(), 53317, t1));
+        assert!(!d.try_begin_at("192.168.0.13".into(), 53317, t1));
     }
 }

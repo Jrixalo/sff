@@ -79,6 +79,7 @@ The [v0.7.0 Release](https://github.com/Jrixalo/sff/releases/tag/v0.7.0) current
    sff share ./report.pdf --http     # share a browser download link — no app needed on the other device
    sff text <peer-or-ip> "hello!"    # instant UTF-8 text / clipboard snippet over sff-v1
    ```
+   > **Note (Wi-Fi multicast filtering):** Some Wi-Fi routers and access points drop client-to-client LAN UDP multicast (`224.0.0.167` / `ff12::fd3a:e420`). If automatic discovery finds no peers on Wi-Fi, connect directly by IP or pin the peer once (`sff peers pin <ip> --fingerprint <SHA256>`).
 
 ---
 

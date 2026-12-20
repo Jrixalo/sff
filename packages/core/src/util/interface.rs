@@ -110,7 +110,13 @@ pub(crate) fn local_interfaces(filter: &InterfaceFilter) -> std::io::Result<Loca
     let mut by_name: Vec<Entry> = Vec::new();
     for interface in if_addrs::get_if_addrs()? {
         if interface.is_loopback() {
-            continue;
+            let explicitly_whitelisted = filter
+                .whitelist
+                .as_ref()
+                .is_some_and(|wl| any_address_matches(&[interface.ip()], wl));
+            if !explicitly_whitelisted {
+                continue;
+            }
         }
 
         match by_name

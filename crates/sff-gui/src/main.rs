@@ -17,7 +17,9 @@ use sff_core::identity::{
 use sff_core::integrity::ConflictPolicy;
 use sff_core::localsend::model::discovery::ProtocolType;
 use sff_core::logging::{LogHandle, SffLogLayer, default_log_dir};
-use sff_core::net_diag::{DiagnosticsReport, FirewallStatus, collect_diagnostics};
+use sff_core::net_diag::{
+    DiagnosticsReport, FirewallStatus, NetInterfaceInfo, collect_diagnostics,
+};
 use sff_core::peers::{PeerRecord, PeerStore, now_unix, parse_peer_addr};
 use sff_core::protocol::{
     IncomingTransferPrompt, ReceiveServerOptions, RunningReceiveServer, SendOptions,
@@ -487,6 +489,69 @@ fn conflict_from_index(idx: u32) -> ConflictPolicy {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceOption {
+    label: String,
+    value: Option<String>,
+    unavailable: bool,
+}
+
+/// Build the interface selector model for the Network tab, preserving any persisted
+/// `pinned_interface` even when it is currently disconnected/unavailable instead of
+/// silently displaying "Auto (filter bridges)".
+fn build_interface_options(
+    lan_interfaces: &[NetInterfaceInfo],
+    current_pin: Option<&str>,
+) -> (Vec<InterfaceOption>, u32, bool) {
+    let mut options = vec![InterfaceOption {
+        label: "Auto (filter bridges)".to_string(),
+        value: None,
+        unavailable: false,
+    }];
+    let mut selected_idx = 0u32;
+    let mut pin_found = false;
+
+    for (i, iface) in lan_interfaces.iter().enumerate() {
+        options.push(InterfaceOption {
+            label: iface.name.clone(),
+            value: Some(iface.name.clone()),
+            unavailable: false,
+        });
+        if current_pin == Some(iface.name.as_str()) {
+            selected_idx = (i + 1) as u32;
+            pin_found = true;
+        }
+    }
+
+    let mut pin_unavailable = false;
+    if let Some(pin) = current_pin.map(str::trim).filter(|s| !s.is_empty())
+        && !pin_found
+    {
+        selected_idx = options.len() as u32;
+        options.push(InterfaceOption {
+            label: format!("{pin} (unavailable)"),
+            value: Some(pin.to_string()),
+            unavailable: true,
+        });
+        pin_unavailable = true;
+    }
+
+    (options, selected_idx, pin_unavailable)
+}
+
+fn interface_selection_subtitle(option: &InterfaceOption) -> String {
+    if option.unavailable {
+        let name = option.value.as_deref().unwrap_or(&option.label);
+        format!(
+            "Pinned interface '{name}' is currently offline or unavailable — reconnect it or switch to Auto"
+        )
+    } else if option.value.is_some() {
+        "Pinned to this active interface for Discover and Receive".to_string()
+    } else {
+        "Auto skips virtual and container bridges".to_string()
+    }
+}
+
 fn request_network_diagnostics(state: &Rc<RefCell<SharedState>>, notify: bool) {
     let (rt, tx) = {
         let g = state.borrow();
@@ -556,35 +621,43 @@ fn render_network_page(
         .title("Interface Pinning")
         .description("Used by Discover and Receive; Auto skips virtual/container bridges")
         .build();
-    let mut iface_choices = vec!["Auto (filter bridges)".to_string()];
-    let mut selected_idx = 0u32;
-    for (i, iface) in report.lan_interfaces.iter().enumerate() {
-        iface_choices.push(iface.name.clone());
-        if current_pin.as_deref() == Some(iface.name.as_str()) {
-            selected_idx = (i + 1) as u32;
-        }
-    }
-    let str_refs: Vec<&str> = iface_choices.iter().map(String::as_str).collect();
+    let (iface_options, selected_idx, pin_unavailable) =
+        build_interface_options(&report.lan_interfaces, current_pin.as_deref());
+    let str_refs: Vec<&str> = iface_options.iter().map(|o| o.label.as_str()).collect();
     let pin_model = gtk4::StringList::new(&str_refs);
+    let initial_subtitle = iface_options
+        .get(selected_idx as usize)
+        .map(interface_selection_subtitle)
+        .unwrap_or_else(|| "Auto skips virtual and container bridges".to_string());
     let pin_row = adw::ComboRow::builder()
         .title("Active Interface")
+        .subtitle(initial_subtitle)
+        .use_markup(false)
         .model(&pin_model)
         .selected(selected_idx)
         .build();
+    let offline_pill = make_pill("offline", true);
+    offline_pill.set_visible(pin_unavailable);
+    pin_row.add_suffix(&offline_pill);
+
     let st_pin = state.clone();
     let s_pin = settings.clone();
-    let choices_clone = iface_choices.clone();
+    let options_clone = iface_options.clone();
     let ov_pin = toast_overlay.clone();
+    let pill_pin = offline_pill.clone();
     pin_row.connect_selected_notify(move |row| {
         let idx = row.selected() as usize;
-        let pinned = if idx == 0 {
-            None
-        } else {
-            choices_clone.get(idx).cloned()
+        let Some(chosen) = options_clone.get(idx) else {
+            return;
         };
-        let label = pinned
-            .clone()
-            .unwrap_or_else(|| "Auto (filter bridges)".to_string());
+        row.set_subtitle(&interface_selection_subtitle(chosen));
+        pill_pin.set_visible(chosen.unavailable);
+
+        let pinned = chosen.value.clone();
+        if st_pin.borrow().pinned_interface == pinned {
+            return;
+        }
+        let label = chosen.label.clone();
         let (rt, tx, listening) = {
             let mut st = st_pin.borrow_mut();
             st.pinned_interface = pinned.clone();
@@ -2657,5 +2730,64 @@ mod tests {
 
         // Empty target rejected.
         assert!(resolve_clipboard_target("   ", &peers).is_err());
+    }
+
+    #[test]
+    fn issue_28_interface_selector_handles_disconnect_reconnect_manual_and_auto() {
+        let active_ifaces = vec![
+            NetInterfaceInfo {
+                name: "wlp194s0".into(),
+                ipv4: vec!["192.168.0.41".into()],
+                ipv6: vec![],
+                is_virtual_bridge: false,
+            },
+            NetInterfaceInfo {
+                name: "enp3s0".into(),
+                ipv4: vec!["192.168.0.42".into()],
+                ipv6: vec![],
+                is_virtual_bridge: false,
+            },
+        ];
+
+        // 1. Automatic selection (None) selects index 0 ("Auto (filter bridges)").
+        let (opts_auto, idx_auto, unavail_auto) = build_interface_options(&active_ifaces, None);
+        assert_eq!(idx_auto, 0);
+        assert!(!unavail_auto);
+        assert_eq!(opts_auto[0].value, None);
+        assert_eq!(opts_auto[0].label, "Auto (filter bridges)");
+
+        // 2. Manual selection of an active interface selects that exact interface.
+        let (opts_man, idx_man, unavail_man) =
+            build_interface_options(&active_ifaces, Some("enp3s0"));
+        assert_eq!(idx_man, 2);
+        assert!(!unavail_man);
+        assert_eq!(opts_man[idx_man as usize].value.as_deref(), Some("enp3s0"));
+        assert_eq!(opts_man[idx_man as usize].label, "enp3s0");
+
+        // 3. Disconnected pinned interface stays visibly selected as unavailable (NOT Auto).
+        let after_disconnect = vec![active_ifaces[0].clone()];
+        let (opts_disc, idx_disc, unavail_disc) =
+            build_interface_options(&after_disconnect, Some("enp3s0"));
+        assert_ne!(idx_disc, 0, "disconnected pin must never revert visually to Auto");
+        assert!(unavail_disc);
+        let chosen = &opts_disc[idx_disc as usize];
+        assert_eq!(chosen.value.as_deref(), Some("enp3s0"));
+        assert_eq!(chosen.label, "enp3s0 (unavailable)");
+        assert!(chosen.unavailable);
+        assert!(interface_selection_subtitle(chosen).contains("offline or unavailable"));
+
+        // 4. Reconnection restores the normal active selection with no duplicate entry.
+        let (opts_reconn, idx_reconn, unavail_reconn) =
+            build_interface_options(&active_ifaces, Some("enp3s0"));
+        assert_eq!(idx_reconn, 2);
+        assert!(!unavail_reconn);
+        assert_eq!(
+            opts_reconn
+                .iter()
+                .filter(|o| o.value.as_deref() == Some("enp3s0"))
+                .count(),
+            1
+        );
+        assert_eq!(opts_reconn[idx_reconn as usize].label, "enp3s0");
     }
 }

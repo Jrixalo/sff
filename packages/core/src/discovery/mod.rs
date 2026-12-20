@@ -590,6 +590,7 @@ pub async fn start(config: DiscoveryConfig, stop_rx: oneshot::Receiver<()>) -> D
                         ip,
                         scope_id,
                         message,
+                        announce: _,
                     } => {
                         if !state.answering.load(Ordering::Relaxed) {
                             continue;

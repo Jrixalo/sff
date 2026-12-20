@@ -48,6 +48,7 @@ impl TestInstance {
                 ip,
                 scope_id,
                 message,
+                announce: _,
             } = event
             else {
                 continue;

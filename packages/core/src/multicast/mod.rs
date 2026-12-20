@@ -12,7 +12,7 @@ mod socket;
 
 use crate::model::discovery::{DeviceType, MulticastMessageV2, ProtocolType};
 use crate::util::interface::InterfaceFilter;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use socket::MulticastSocket;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -147,6 +147,11 @@ pub enum MulticastEvent {
 
         /// The message as it was received.
         message: MulticastMessageV2,
+
+        /// Whether the sender requested a response (`"announce": true` in LocalSend v2.2,
+        /// defaulting to `true` when omitted; `false` marks a one-shot UDP fallback response
+        /// that must not trigger another UDP response).
+        announce: bool,
     },
 
     /// Every receive socket failed permanently, e.g. because the OS
@@ -179,13 +184,25 @@ struct AnnouncedMessage {
     announce: bool,
 }
 
+fn default_announce_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct IncomingMulticastMessage {
+    #[serde(flatten)]
+    message: MulticastMessageV2,
+    #[serde(default = "default_announce_true")]
+    announce: bool,
+}
+
 impl MulticastState {
-    /// Sends one announcement on every interface. Failing interfaces are
-    /// skipped: discovery on the remaining ones must keep working.
-    async fn send(&self) {
+    /// Sends one multicast packet (`announce: true` for announcements, `false` for one-shot
+    /// UDP fallback responses) on every interface. Failing interfaces are skipped.
+    async fn send_with_announce(&self, announce: bool) {
         let message = AnnouncedMessage {
             message: self.device.to_message(),
-            announce: true,
+            announce,
         };
         let payload = match serde_json::to_vec(&message) {
             Ok(payload) => payload,
@@ -229,8 +246,19 @@ impl MulticastHandle {
             }
 
             tracing::debug!("Announcing via UDP multicast");
-            self.state.send().await;
+            self.state.send_with_announce(true).await;
         }
+    }
+
+    /// Sends a single LocalSend v2.2 UDP multicast fallback response (`"announce": false`)
+    /// so peers that cannot accept an HTTP `/register` callback can still discover this device
+    /// without triggering an announcement loop.
+    pub async fn respond(&self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        tracing::debug!("Sending one-shot UDP multicast response (announce=false)");
+        self.state.send_with_announce(false).await;
     }
 
     /// Waits until discovery has terminated and all sockets have been closed,
@@ -364,8 +392,8 @@ async fn receive_loop(
             }
         };
 
-        let message = match serde_json::from_slice::<MulticastMessageV2>(&buffer[..size]) {
-            Ok(message) => message,
+        let incoming = match serde_json::from_slice::<IncomingMulticastMessage>(&buffer[..size]) {
+            Ok(incoming) => incoming,
             Err(err) => {
                 tracing::warn!("Could not parse multicast message from {source}: {err:#}");
                 continue;
@@ -373,7 +401,7 @@ async fn receive_loop(
         };
 
         // Loopback is enabled, so our own messages come back as well.
-        if message.fingerprint == state.device.fingerprint {
+        if incoming.message.fingerprint == state.device.fingerprint {
             continue;
         }
 
@@ -383,7 +411,8 @@ async fn receive_loop(
                 SocketAddr::V6(source) if source.scope_id() != 0 => Some(source.scope_id()),
                 _ => None,
             },
-            message,
+            message: incoming.message,
+            announce: incoming.announce,
         };
 
         if event_tx.send(event).await.is_err() {
@@ -421,5 +450,29 @@ mod tests {
         assert!(json.contains("\"fingerprint\":\"my-fingerprint\""));
         assert!(json.contains("\"deviceType\":\"desktop\""));
         assert!(!json.contains("deviceModel"));
+    }
+
+    #[test]
+    fn test_incoming_multicast_message_parses_announce_flag_and_defaults_true() {
+        let with_false = r#"{
+            "alias": "Peer",
+            "version": "2.2",
+            "fingerprint": "AABBCCDD",
+            "port": 53317,
+            "protocol": "https",
+            "announce": false
+        }"#;
+        let parsed_false: IncomingMulticastMessage = serde_json::from_str(with_false).unwrap();
+        assert!(!parsed_false.announce);
+
+        let omitted = r#"{
+            "alias": "Peer",
+            "version": "2.2",
+            "fingerprint": "AABBCCDD",
+            "port": 53317,
+            "protocol": "https"
+        }"#;
+        let parsed_omitted: IncomingMulticastMessage = serde_json::from_str(omitted).unwrap();
+        assert!(parsed_omitted.announce);
     }
 }
