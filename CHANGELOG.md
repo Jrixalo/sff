@@ -2,6 +2,11 @@
 
 All notable changes to **Somewhat Fucking Fast (SFF)** are documented here. Versions map one-to-one to the project milestones in git history.
 
+## [Unreleased]
+- Added cross-distro `install.sh` for Fedora (`dnf`) and CachyOS / Arch (`pacman`) with `--cli-only`, `--prefix`, `--enable-service`, `--skip-deps`, and `--uninstall`.
+- Added native Arch / CachyOS `packaging/PKGBUILD` (`0.6.0`).
+- Streamlined `README.md` into an official app landing page with concise copy-paste installation and collapsible CLI reference.
+
 ## [0.6.0] — 2026-12-20 *(Milestone 5 — CI & Packaging)*
 - Added GitHub Actions CI (`.github/workflows/ci.yml`) running `clippy --no-deps -D warnings`, tests, and release builds on Ubuntu 24.04.
 - Added GitHub Actions release pipeline (`.github/workflows/release.yml`) for static musl `sff` CLI (`x86_64`, `aarch64`), Fedora RPM, AppImage, Flatpak bundle (GNOME 50), and `SHA256SUMS.txt`.
