@@ -55,7 +55,7 @@ Preserve the 4-crate Cargo workspace (`resolver = "3"`, `Cargo.lock` v4) pending
   - Only release builds under `~/.local/bin` (or matching `~/.local/share/sff/install.json` prefix) classify as `UserLocalBin`.
 - **Ports & firewall posture (`53317`–`53319`):**
   - `53317/tcp` + `53317/udp`: Default Protocol v2.2 + UDP multicast (`224.0.0.167` / `ff12::fd3a:e420`).
-  - `53318/tcp` (resume) & `53319/tcp` (`sff-v1`): Plaintext/unauthenticated today (`#5`, `#8`); must remain opt-in/disabled by default and excluded from `sff.service`, `sff-gui`, and firewall recommendations until Phase 1 mTLS/auth/dual-stack hardening is complete.
+  - `53318/tcp` (resume) & `53319/tcp` (`sff-v1`): Wrapped in mandatory mTLS + PIN/trust auth + dual-stack in Phase 1, but **remain explicitly experimental and disabled by default** (excluded from `sff.service`, `sff-gui`, and firewall hints) until all mandatory sidecar release blockers are resolved: per-IP PIN rate limiting, mTLS handshake/read timeouts, concurrent connection limits, abandoned session expiry/cleanup, and `total_bytes`/batch/text resource caps.
   - Unprivileged firewall diagnostics (`#22`): Handle `firewall-cmd --query-port` exit code `1` (`"no"`) as `Some(false)`, and report unprivileged `ufw` rule status accurately without requiring root or fabricating blocking state.
 
 ## 6. Packaging & Release Policy
@@ -68,9 +68,11 @@ Preserve the 4-crate Cargo workspace (`resolver = "3"`, `Cargo.lock` v4) pending
 ## 7. Formatting Policy & Outstanding Verification Tasks
 
 - **Formatting policy:** Every newly added or edited Rust hunk must conform to `rustfmt` (`edition = "2024"`). Pre-existing workspace formatting drift (17 files in `crates/`, 4 files in vendored `packages/core/`) is tracked separately; a dedicated authorized sweep should target SFF crates (`cargo fmt -p sff-core -p sff-cli -p sff-gui`) while leaving vendored `packages/core` untouched to minimize upstream divergence.
-- **Outstanding Phase 0 host follow-ups (non-blocking for Phase 0 code readiness):**
-  - **Minisforum SSHFS 3.7.7 mount optimisation:** Apply and persist `reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,dir_cache=no,auto_cache,entry_timeout=1,attr_timeout=1,negative_timeout=0`.
+- **Outstanding host verification & tracked blockers:**
+  - **Minisforum SSHFS cache-coherency failure:** Stale cross-host file visibility occurred during Phase 1 verification over SSHFS. Minisforum must apply and verify SSHFS 3.7.7 mount/cache options (`reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,dir_cache=no,auto_cache,entry_timeout=1,attr_timeout=1,negative_timeout=0`, or `direct_io` if stale content reads recur) and confirm live cross-host cache coherency before subsequent handoffs.
   - **Minisforum KDE Plasma cold-start verification (`#6`):** Cold-start `sff-gui <file>` on KDE Plasma Wayland to confirm `#6` (`GLib-GIO-CRITICAL`) is resolved prior to closing `#6` on GitHub.
+  - **Mandatory sidecar release blockers:** Per-IP PIN brute-force rate limiting, mTLS handshake and read timeouts, max concurrent connection limits, abandoned `ParallelInit` session expiry/cleanup, and configurable `total_bytes`/batch/text resource caps must be implemented and verified before sidecars (`53318`/`53319`) leave experimental status or are considered release-ready.
+  - **Phase 2 GUI approval dialog timeout:** Wire a timeout and `PrepareUploadAborted` auto-dismissal on the `sff-gui` `IncomingTransferPrompt` dialog so unanswered dialogs cannot starve the single v2 upload session slot.
 
 ## 8. Phased Roadmap
 

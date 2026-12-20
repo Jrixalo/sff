@@ -12,14 +12,23 @@ fn default_port() -> u16 {
     DEFAULT_PORT
 }
 
+/// Current `settings.json` schema version.
+///
+/// Version 2 resets legacy `v0.7.0` (version 0/1) `auto_accept_all = true` values
+/// back to `false` because `v0.7.0` defaulted `auto_accept_all` to `true` without
+/// requiring explicit user consent.
+pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+
 /// Persistent user settings stored at `~/.config/sff/settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub settings_version: u32,
     // Transfers & defaults
     pub save_dir: Option<PathBuf>,
     #[serde(default)]
     pub conflict_policy: ConflictPolicy,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_accept_all: bool,
     #[serde(default)]
     pub plain_http: bool,
@@ -48,9 +57,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             save_dir: None,
             conflict_policy: ConflictPolicy::AutoRename,
-            auto_accept_all: true,
+            auto_accept_all: false,
             plain_http: false,
             port: DEFAULT_PORT,
             resume_port: None,
@@ -70,13 +80,29 @@ impl Settings {
         config_dir.join("settings.json")
     }
 
-    /// Load settings from `config_dir/settings.json`, falling back to defaults if missing or corrupt.
+    /// Load settings from `config_dir/settings.json`, migrating unsafe legacy
+    /// `v0.7.0` `auto_accept_all` defaults and falling back to defaults if missing or corrupt.
     pub fn load(config_dir: &Path) -> Self {
         let path = Self::file_path(config_dir);
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let Ok(mut settings) = serde_json::from_str::<Self>(&raw) else {
+            return Self::default();
+        };
+        if settings.settings_version < CURRENT_SETTINGS_VERSION {
+            if settings.auto_accept_all {
+                tracing::warn!(
+                    "Migrating legacy settings (v{} -> v{}): resetting auto_accept_all to false; re-enable explicitly in Receive if desired",
+                    settings.settings_version,
+                    CURRENT_SETTINGS_VERSION
+                );
+                settings.auto_accept_all = false;
+            }
+            settings.settings_version = CURRENT_SETTINGS_VERSION;
+            let _ = settings.save(config_dir);
+        }
+        settings
     }
 
     /// Atomically persist settings via temp file + rename.
@@ -111,8 +137,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sff-settings-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Missing file => defaults (with privacy-safe defaults enabled).
+        // Missing file => defaults (with privacy-safe and confirmation-safe defaults enabled).
         let def = Settings::load(&dir);
+        assert!(!def.auto_accept_all);
         assert!(def.auto_check_updates);
         assert!(def.error_logging_enabled);
         assert!(def.redact_network_details);
@@ -130,6 +157,42 @@ mod tests {
         // Corrupt JSON => falls back cleanly to defaults.
         std::fs::write(Settings::file_path(&dir), "{ not valid json").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_v070_auto_accept_all_without_clobbering_explicit_v2_opt_in() {
+        let dir = std::env::temp_dir().join(format!("sff-settings-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Simulate a v0.7.0 settings.json (missing settings_version, auto_accept_all: true).
+        let legacy_json = r#"{
+            "save_dir": null,
+            "conflict_policy": "SkipIdentical",
+            "auto_accept_all": true,
+            "plain_http": false,
+            "port": 53317,
+            "skipped_version": "v0.7.0"
+        }"#;
+        std::fs::write(Settings::file_path(&dir), legacy_json).unwrap();
+
+        let migrated = Settings::load(&dir);
+        assert_eq!(migrated.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(
+            !migrated.auto_accept_all,
+            "legacy v0.7.0 auto_accept_all must be reset to false on migration"
+        );
+        assert_eq!(migrated.conflict_policy, ConflictPolicy::SkipIdentical);
+        assert_eq!(migrated.skipped_version.as_deref(), Some("v0.7.0"));
+
+        // Explicit opt-in after migration (settings_version >= 2) must be preserved.
+        let mut explicit = migrated;
+        explicit.auto_accept_all = true;
+        explicit.save(&dir).unwrap();
+        let reloaded = Settings::load(&dir);
+        assert_eq!(reloaded.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(reloaded.auto_accept_all);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

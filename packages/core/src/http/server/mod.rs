@@ -604,6 +604,10 @@ impl RequestClientInfo {
         }
     }
 
+    pub(crate) fn is_mtls_verified(&self) -> bool {
+        self.tls && self.cert.is_some()
+    }
+
     fn extract_public_key(&self) -> Option<String> {
         match &self.cert {
             Some(cert) => match public_key_from_cert_der(cert) {

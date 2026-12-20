@@ -41,6 +41,10 @@ pub enum ServerEventV2 {
 
         /// The device information sent by the remote device.
         info: RegisterDtoV2,
+
+        /// Whether `info.fingerprint` was cryptographically proven via an mTLS
+        /// client certificate (always `false` on plain HTTP).
+        fingerprint_verified: bool,
     },
 
     /// A sender requests to upload files via `POST /api/localsend/v2/prepare-upload`.
@@ -74,6 +78,11 @@ pub enum ServerEventV2 {
         /// browser while the web pages are served): the sender is anonymous and
         /// must not be treated as a known device.
         sender_fingerprint: Option<String>,
+
+        /// Whether `sender_fingerprint` was cryptographically verified via mTLS
+        /// client certificate authentication (`false` on plain HTTP or anonymous
+        /// browser sessions).
+        sender_fingerprint_verified: bool,
 
         /// The offered files, mapped by file ID.
         files: HashMap<String, FileDto>,
@@ -195,6 +204,7 @@ pub(crate) async fn register(
             if let Err(err) = v2.event_tx.try_send(ServerEventV2::Register {
                 ip: client_info.ip,
                 info: payload,
+                fingerprint_verified: client_info.is_mtls_verified(),
             }) {
                 tracing::debug!("Dropped a register event: {err}");
             }
@@ -313,6 +323,7 @@ pub(crate) async fn prepare_upload(
         ip: client_info.ip,
         info: payload.info,
         sender_fingerprint,
+        sender_fingerprint_verified: client_info.is_mtls_verified(),
         files: payload.files.clone(),
         decision_tx,
     };

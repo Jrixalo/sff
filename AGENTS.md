@@ -33,7 +33,7 @@ This file governs all AI agents and developers working on **Somewhat Fucking Fas
 
 - Preserve the 4-crate workspace (`crates/sff-core`, `crates/sff-cli`, `crates/sff-gui`, `packages/core`) unless evidence justifies a change. Keep `packages/core` divergence minimal.
 - **Security first:** Resolve Critical/High security issues in [ISSUES.md](ISSUES.md) (`#3`, `#4`, `#5`, `#7`, `#8`, `#19`) before new feature work.
-- **Insecure sidecars disabled:** Keep `--resume-port` (`53318`) and `--fast-port` (`53319`) opt-in/disabled by default and out of `sff.service`, `sff-gui`, and firewall hints until `#5` and `#8` (mTLS, auth, dual-stack, interval checks) are verified complete.
+- **Experimental sidecars disabled by default:** Keep `--resume-port` (`53318`) and `--fast-port` (`53319`) explicitly experimental, opt-in/disabled by default, and out of `sff.service`, `sff-gui`, and firewall hints until all mandatory sidecar release blockers (PIN brute-force rate limiting, mTLS handshake/read timeouts, concurrent connection limits, abandoned session expiry, and size/batch resource caps) are implemented and verified.
 - **Self-update safety:** Development and unknown installs (`InstallKind::DevBuild`, `InstallKind::Unknown`) must never be self-update eligible.
 - **Experimental dependency changes:** WebRTC feature gating and `sha2` alignment are deferred experiments requiring Z13 lockfile verification, feature-unification checks, and 2-host validation before adoption.
 
@@ -57,7 +57,9 @@ cargo test --locked -p sff-core -p sff-cli -p sff-gui
 test ! -e target && test ! -e dist
 ```
 
-## 6. Outstanding Host Verification Tasks
+## 6. Outstanding Host Verification & Release Blockers
 
-- **Minisforum SSHFS 3.7.7 mount optimisation:** Apply and persist the recommended mount options (`reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,dir_cache=no,auto_cache,entry_timeout=1,attr_timeout=1,negative_timeout=0`).
+- **Minisforum SSHFS cache-coherency failure (action required before next handoff):** A cache-coherency failure was observed on Minisforum during Phase 1 verification (stale file visibility over SSHFS). Re-mount and persist SSHFS 3.7.7 options (`reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,dir_cache=no,auto_cache,entry_timeout=1,attr_timeout=1,negative_timeout=0`; use `direct_io` if stale content reads persist) and verify immediate cross-host file visibility before trusting SSHFS reads.
 - **Minisforum KDE Plasma cold-start check (`#6`):** Cold-start `sff-gui <file>` on KDE Plasma Wayland to confirm `#6` (`GLib-GIO-CRITICAL`) is resolved before Z13 closes `#6` on GitHub.
+- **Mandatory sidecar release blockers (before sidecars can leave experimental status):** Per-IP PIN rate limiting, mTLS handshake/read timeouts, concurrent connection caps, abandoned `ParallelInit` session expiry/cleanup, and `total_bytes`/batch/text resource caps.
+- **Phase 2 tracked GUI safeguard:** Add an interactive approval dialog timeout / disconnect cancellation handler for `IncomingTransferPrompt` in `sff-gui` so unanswered prompts cannot hold the v2 session slot open indefinitely.

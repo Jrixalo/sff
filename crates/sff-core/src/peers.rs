@@ -103,11 +103,59 @@ impl PeerStore {
     }
 
     /// Insert or refresh a peer, preserving `pinned`, `trusted`, `auto_accept`, and `save_dir`.
-    pub fn upsert(&mut self, mut record: PeerRecord) {
-        if let Some(existing) = self.peers.iter_mut().find(|p| match (&p.fingerprint, &record.fingerprint) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ => p.ip == record.ip && p.port == record.port,
-        }) {
+    /// Never downgrades an existing `Https` peer to `Http`.
+    pub fn upsert(&mut self, record: PeerRecord) {
+        self.upsert_with_verification(record, true);
+    }
+
+    /// Insert or refresh a peer from an unverified source (plain HTTP, multicast announcement,
+    /// or one-off HTTP fallback). Refuses to overwrite routing/protocol/identity of an existing
+    /// trusted peer and never downgrades `Https` to `Http`.
+    pub fn upsert_unverified(&mut self, record: PeerRecord) {
+        self.upsert_with_verification(record, false);
+    }
+
+    /// Insert or refresh a peer with explicit mTLS verification provenance.
+    pub fn upsert_with_verification(&mut self, mut record: PeerRecord, verified: bool) {
+        let matched_idx = self
+            .peers
+            .iter()
+            .position(|p| match (&p.fingerprint, &record.fingerprint) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => p.ip == record.ip && p.port == record.port,
+            })
+            .or_else(|| {
+                if !verified {
+                    // Prevent unverified records with a different/spoofed fingerprint from
+                    // spawning duplicate peer rows at the same (ip, port).
+                    self.peers
+                        .iter()
+                        .position(|p| p.ip == record.ip && p.port == record.port)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(idx) = matched_idx {
+            let existing = &mut self.peers[idx];
+            if !verified {
+                if existing.trusted || existing.pinned {
+                    // Never allow unverified plain-HTTP or multicast packets to hijack or
+                    // mutate a trusted/pinned peer's IP, port, protocol, alias, or fingerprint.
+                    return;
+                }
+                if let (Some(existing_fp), Some(incoming_fp)) =
+                    (&existing.fingerprint, &record.fingerprint)
+                    && !existing_fp.eq_ignore_ascii_case(incoming_fp)
+                {
+                    // Ignore conflicting unverified fingerprint claims on the same endpoint.
+                    return;
+                }
+            }
+            if existing.protocol == ProtocolType::Https && record.protocol == ProtocolType::Http {
+                // Never silently downgrade a stored HTTPS peer to plaintext HTTP.
+                record.protocol = ProtocolType::Https;
+            }
             record.pinned = record.pinned || existing.pinned;
             record.trusted = record.trusted || existing.trusted;
             record.auto_accept = record.auto_accept || existing.auto_accept;
@@ -122,6 +170,15 @@ impl PeerStore {
             }
             *existing = record;
         } else {
+            if !verified {
+                let alias_conflict = self.peers.iter().any(|p| {
+                    (p.trusted || p.pinned) && p.alias.eq_ignore_ascii_case(&record.alias)
+                });
+                if alias_conflict {
+                    // Refuse to insert an unverified shadow peer impersonating a trusted/pinned alias.
+                    return;
+                }
+            }
             self.peers.push(record);
         }
         self.peers.sort_by(|a, b| {
@@ -349,5 +406,161 @@ mod tests {
             phone_dir
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unverified_updates_cannot_hijack_trusted_peers_or_downgrade_https() {
+        let mut store = PeerStore::default();
+        store
+            .pin(
+                "192.168.0.50:53317",
+                53317,
+                Some("TrustedPhone".into()),
+                ProtocolType::Https,
+                Some("AABBCCDD11223344".into()),
+            )
+            .unwrap();
+        store.set_trust("TrustedPhone", true, None).unwrap();
+
+        // Spoofed unverified plain-HTTP update claiming the trusted fingerprint must be ignored.
+        store.upsert_unverified(PeerRecord {
+            alias: "Attacker".into(),
+            fingerprint: Some("AABBCCDD11223344".into()),
+            ip: "192.168.0.99".into(),
+            port: 55555,
+            protocol: ProtocolType::Http,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+
+        let trusted = store.resolve("TrustedPhone").unwrap();
+        assert_eq!(trusted.ip, "192.168.0.50");
+        assert_eq!(trusted.port, 53317);
+        assert_eq!(trusted.protocol, ProtocolType::Https);
+        assert!(trusted.trusted);
+
+        // Even for a non-trusted HTTPS peer, an HTTP update must not downgrade protocol to Http.
+        store.upsert(PeerRecord {
+            alias: "Laptop".into(),
+            fingerprint: Some("1122334455667788".into()),
+            ip: "192.168.0.60".into(),
+            port: 53317,
+            protocol: ProtocolType::Https,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+        store.upsert_unverified(PeerRecord {
+            alias: "Laptop".into(),
+            fingerprint: Some("1122334455667788".into()),
+            ip: "192.168.0.60".into(),
+            port: 53317,
+            protocol: ProtocolType::Http,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+        assert_eq!(
+            store.resolve("Laptop").unwrap().protocol,
+            ProtocolType::Https
+        );
+    }
+
+    #[test]
+    fn unverified_records_cannot_spawn_duplicate_endpoints_or_shadow_trusted_aliases() {
+        let mut store = PeerStore::default();
+        store
+            .pin(
+                "192.168.0.50:53317",
+                53317,
+                Some("TrustedPhone".into()),
+                ProtocolType::Https,
+                Some("AABBCCDD11223344".into()),
+            )
+            .unwrap();
+        store.set_trust("TrustedPhone", true, None).unwrap();
+
+        // 1. Unverified record on the same (ip, port) with a DIFFERENT fingerprint must not
+        //    spawn a duplicate peer record or overwrite the trusted peer.
+        store.upsert_unverified(PeerRecord {
+            alias: "RogueSameIp".into(),
+            fingerprint: Some("DEADBEEF00001111".into()),
+            ip: "192.168.0.50".into(),
+            port: 53317,
+            protocol: ProtocolType::Http,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+        assert_eq!(store.peers.len(), 1);
+        assert_eq!(store.peers[0].alias, "TrustedPhone");
+        assert_eq!(
+            store.peers[0].fingerprint.as_deref(),
+            Some("AABBCCDD11223344")
+        );
+
+        // 2. Unverified record on a DIFFERENT IP cloning a trusted peer's alias must be refused.
+        store.upsert_unverified(PeerRecord {
+            alias: "trustedphone".into(),
+            fingerprint: Some("9999888877776666".into()),
+            ip: "192.168.0.99".into(),
+            port: 53317,
+            protocol: ProtocolType::Http,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+        assert_eq!(store.peers.len(), 1);
+        assert_eq!(store.resolve("TrustedPhone").unwrap().ip, "192.168.0.50");
+
+        // 3. Unverified record with conflicting fingerprint on an existing untrusted endpoint
+        //    must not spawn a duplicate or overwrite its stored fingerprint.
+        store.upsert(PeerRecord {
+            alias: "Workstation".into(),
+            fingerprint: Some("1111222233334444".into()),
+            ip: "192.168.0.61".into(),
+            port: 53317,
+            protocol: ProtocolType::Https,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+        store.upsert_unverified(PeerRecord {
+            alias: "Workstation".into(),
+            fingerprint: Some("5555666677778888".into()),
+            ip: "192.168.0.61".into(),
+            port: 53317,
+            protocol: ProtocolType::Http,
+            device_model: None,
+            pinned: false,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
+            last_seen_unix: now_unix(),
+        });
+        assert_eq!(store.peers.len(), 2);
+        assert_eq!(
+            store.resolve("Workstation").unwrap().fingerprint.as_deref(),
+            Some("1111222233334444")
+        );
     }
 }

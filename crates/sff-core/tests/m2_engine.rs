@@ -6,6 +6,7 @@ use sff_core::protocol::{
     ReceiveServerOptions, SendOptions, send_files_v2, start_receive_server,
 };
 use sff_core::resume::{ResumeStore, send_file_resumable, start_resume_server};
+use sff_core::sidecar_tls::SidecarAuthConfig;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 
@@ -26,12 +27,21 @@ async fn resumable_transfer_picks_up_from_saved_offset_after_drop() {
     let src_file = src_dir.join("large.bin");
     tokio::fs::write(&src_file, &payload).await.unwrap();
 
+    let rx_id = Arc::new(DeviceIdentity::generate_ephemeral("RxResume").unwrap());
+    let tx_id = DeviceIdentity::generate_ephemeral("TxResume").unwrap();
+
     let resume_store = Arc::new(Mutex::new(ResumeStore::load(&state_dir).unwrap()));
     let (rx_tx, mut rx_rx) = mpsc::channel(4);
     let srv = start_resume_server(
         0,
         dst_dir.clone(),
         ConflictPolicy::AutoRename,
+        SidecarAuthConfig {
+            identity: rx_id.clone(),
+            pin: None,
+            auto_accept: true,
+            peer_store: None,
+        },
         resume_store.clone(),
         rx_tx,
     )
@@ -42,9 +52,11 @@ async fn resumable_transfer_picks_up_from_saved_offset_after_drop() {
     // Attempt 1: simulate Wi-Fi drop after 1 MiB.
     let first_cap = 1_048_576u64;
     let r1 = send_file_resumable(
+        &tx_id,
         &addr,
+        Some(&rx_id.fingerprint),
+        None,
         &src_file,
-        Some("DEADBEAF12345678".into()),
         Some("wlp194s0".into()),
         Some(first_cap),
         |_, _, _, _, _| {},
@@ -60,14 +72,20 @@ async fn resumable_transfer_picks_up_from_saved_offset_after_drop() {
         let guard = resume_store.lock().await;
         assert_eq!(guard.entries.len(), 1);
         assert_eq!(guard.entries[0].bytes_received, first_cap);
+        assert_eq!(
+            guard.entries[0].peer_fingerprint.as_deref(),
+            Some(tx_id.fingerprint.as_str())
+        );
         assert!(guard.entries[0].part_path.exists());
     }
 
     // Attempt 2: retry — must resume from exact saved offset 1 MiB!
     let r2 = send_file_resumable(
+        &tx_id,
         &addr,
+        Some(&rx_id.fingerprint),
+        None,
         &src_file,
-        Some("DEADBEAF12345678".into()),
         Some("wlp194s0".into()),
         None,
         |_, _, _, _, _| {},

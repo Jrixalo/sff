@@ -1,8 +1,13 @@
+use crate::device_cert::DeviceIdentity;
 use crate::integrity::{
     ConflictPolicy, DestinationDecision, finalize_part, hash_file_blake3, hash_file_sha256,
     part_path_for, resolve_destination,
 };
 use crate::peers::now_unix;
+use crate::sidecar_tls::{
+    SidecarAuthConfig, authorize_sidecar_peer, bind_dual_stack_tcp, build_sidecar_tls_acceptor,
+    connect_sidecar_tls, extract_verified_client_fingerprint,
+};
 use crate::stats::TransferStats;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,12 +16,12 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, oneshot};
 
 pub const DEFAULT_RESUME_PORT: u16 = 53318;
 const CHUNK_SIZE: usize = 256 * 1024;
 const CHECKPOINT_INTERVAL_BYTES: u64 = 1024 * 1024;
+const MAX_RESUME_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeEntry {
@@ -143,10 +148,13 @@ impl ResumeStore {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeRequest {
     pub transfer_id: String,
+    #[serde(default)]
     pub peer_fingerprint: Option<String>,
     pub file_name: String,
     pub total_bytes: u64,
     pub sha256_expected: Option<String>,
+    #[serde(default)]
+    pub pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,19 +198,21 @@ impl RunningResumeServer {
     }
 }
 
-/// Start an SFF offset-based resumable receive listener on TCP `port` (0 = ephemeral).
-/// Keeps `.sff.part` and records exact `bytes_received` on socket drop so a retry
-/// resumes cleanly from the saved offset.
+/// Start a dual-stack mTLS SFF offset-based resumable receive listener on TCP `port` (0 = ephemeral).
+/// Derives peer identity solely from the verified mTLS client certificate, enforces PIN/trust
+/// authorization, keeps `.sff.part`, and records exact `bytes_received` on socket drop.
 pub async fn start_resume_server(
     port: u16,
     save_dir: PathBuf,
     conflict_policy: ConflictPolicy,
+    auth: SidecarAuthConfig,
     resume_store: Arc<Mutex<ResumeStore>>,
     on_received: tokio::sync::mpsc::Sender<ResumeReceivedFile>,
 ) -> Result<RunningResumeServer> {
     tokio::fs::create_dir_all(&save_dir).await?;
-    let listener = TcpListener::bind(("0.0.0.0", port)).await?;
+    let listener = bind_dual_stack_tcp(port).await?;
     let bound_port = listener.local_addr()?.port();
+    let acceptor = build_sidecar_tls_acceptor(&auth.identity)?;
     let (stop_tx, mut stop_rx) = oneshot::channel();
 
     let task = tokio::spawn(async move {
@@ -213,14 +223,25 @@ pub async fn start_resume_server(
                     let Ok((stream, _addr)) = accepted else {
                         continue;
                     };
+                    let _ = stream.set_nodelay(true);
+                    let acceptor = acceptor.clone();
                     let save_dir = save_dir.clone();
+                    let auth = auth.clone();
                     let store = resume_store.clone();
                     let tx = on_received.clone();
                     tokio::spawn(async move {
+                        let tls_stream = match acceptor.accept(stream).await {
+                            Ok(s) => s,
+                            Err(err) => {
+                                tracing::warn!("Resume mTLS handshake rejected: {err:#}");
+                                return;
+                            }
+                        };
                         if let Err(err) = handle_resume_conn(
-                            stream,
+                            tls_stream,
                             &save_dir,
                             conflict_policy,
+                            &auth,
                             store,
                             tx,
                         )
@@ -241,46 +262,92 @@ pub async fn start_resume_server(
     })
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 async fn handle_resume_conn(
-    stream: TcpStream,
+    stream: localsend::tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     save_dir: &Path,
     conflict_policy: ConflictPolicy,
+    auth: &SidecarAuthConfig,
     resume_store: Arc<Mutex<ResumeStore>>,
     on_received: tokio::sync::mpsc::Sender<ResumeReceivedFile>,
 ) -> Result<()> {
-    let (read_half, mut write_half) = stream.into_split();
+    // Always derive peer identity from the mTLS-verified client certificate, never from client JSON.
+    let verified_fp = extract_verified_client_fingerprint(&stream)?;
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    let mut header_line = String::new();
-    let n = reader.read_line(&mut header_line).await?;
+    let mut raw_header = Vec::new();
+    let n = (&mut reader)
+        .take((MAX_RESUME_HEADER_BYTES + 1) as u64)
+        .read_until(b'\n', &mut raw_header)
+        .await?;
     if n == 0 {
         anyhow::bail!("empty resume handshake");
     }
-    let req: ResumeRequest = serde_json::from_str(header_line.trim())
-        .context("invalid resume handshake JSON")?;
+    if raw_header.len() > MAX_RESUME_HEADER_BYTES {
+        anyhow::bail!("resume handshake exceeds {MAX_RESUME_HEADER_BYTES} byte limit");
+    }
+    let header_line =
+        String::from_utf8(raw_header).context("resume handshake is not valid UTF-8")?;
+    let req: ResumeRequest =
+        serde_json::from_str(header_line.trim()).context("invalid resume handshake JSON")?;
+
+    let dest_root =
+        match authorize_sidecar_peer(auth, &verified_fp, req.pin.as_deref(), save_dir).await {
+            Ok(dir) => dir,
+            Err(code) => {
+                let ack = serde_json::to_string(&ResumeAck {
+                    status: code.to_string(),
+                    offset: 0,
+                })?;
+                write_half.write_all(format!("{ack}\n").as_bytes()).await?;
+                write_half.flush().await?;
+                anyhow::bail!("resume transfer rejected: {code}");
+            }
+        };
+
+    let Some(expected_sha256) = req
+        .sha256_expected
+        .as_deref()
+        .filter(|s| is_valid_sha256_hex(s))
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        let ack = serde_json::to_string(&ResumeAck {
+            status: "missing_sha256".to_string(),
+            offset: 0,
+        })?;
+        write_half.write_all(format!("{ack}\n").as_bytes()).await?;
+        write_half.flush().await?;
+        anyhow::bail!("resume request missing valid 64-hex sha256_expected");
+    };
+
+    tokio::fs::create_dir_all(&dest_root).await?;
 
     let safe_name = localsend::util::filename::sanitize(
         &req.file_name,
         localsend::util::filename::Rules::Windows,
     );
 
-    // Check if an interrupted partial transfer already exists on disk.
+    // Check if an interrupted partial transfer already exists on disk for this verified peer.
     let existing = {
         let guard = resume_store.lock().await;
         guard.find_resumable(
-            req.peer_fingerprint.as_deref(),
+            Some(&verified_fp),
             &safe_name,
             req.total_bytes,
-            req.sha256_expected.as_deref(),
+            Some(&expected_sha256),
         )
     };
 
     let (part_path, final_path, start_offset, status) = if let Some((entry, disk_len)) = existing {
         (entry.part_path, entry.final_path, disk_len, "resume")
     } else {
-        let candidate = save_dir.join(&safe_name);
+        let candidate = dest_root.join(&safe_name);
         match resolve_destination(
             &candidate,
-            req.sha256_expected.as_deref(),
+            Some(&expected_sha256),
             Some(req.total_bytes),
             conflict_policy,
         )
@@ -320,17 +387,17 @@ async fn handle_resume_conn(
     file.set_len(start_offset).await?;
     file.seek(SeekFrom::Start(start_offset)).await?;
 
-    // Record initial entry so even an immediate drop is tracked.
+    // Record initial entry keyed by mTLS-verified fingerprint.
     let mut bytes_received = start_offset;
     let mut since_checkpoint = 0u64;
     {
         let mut guard = resume_store.lock().await;
         guard.upsert(ResumeEntry {
             transfer_id: req.transfer_id.clone(),
-            peer_fingerprint: req.peer_fingerprint.clone(),
+            peer_fingerprint: Some(verified_fp.clone()),
             file_name: safe_name.clone(),
             total_bytes: req.total_bytes,
-            sha256_expected: req.sha256_expected.clone(),
+            sha256_expected: Some(expected_sha256.clone()),
             part_path: part_path.clone(),
             final_path: final_path.clone(),
             bytes_received,
@@ -364,10 +431,10 @@ async fn handle_resume_conn(
                     let mut guard = resume_store.lock().await;
                     guard.upsert(ResumeEntry {
                         transfer_id: req.transfer_id.clone(),
-                        peer_fingerprint: req.peer_fingerprint.clone(),
+                        peer_fingerprint: Some(verified_fp.clone()),
                         file_name: safe_name.clone(),
                         total_bytes: req.total_bytes,
-                        sha256_expected: req.sha256_expected.clone(),
+                        sha256_expected: Some(expected_sha256.clone()),
                         part_path: part_path.clone(),
                         final_path: final_path.clone(),
                         bytes_received,
@@ -391,10 +458,10 @@ async fn handle_resume_conn(
         let mut guard = resume_store.lock().await;
         guard.upsert(ResumeEntry {
             transfer_id: req.transfer_id,
-            peer_fingerprint: req.peer_fingerprint,
+            peer_fingerprint: Some(verified_fp),
             file_name: safe_name,
             total_bytes: req.total_bytes,
-            sha256_expected: req.sha256_expected,
+            sha256_expected: Some(expected_sha256),
             part_path,
             final_path,
             bytes_received,
@@ -404,16 +471,16 @@ async fn handle_resume_conn(
         return Err(err);
     }
 
-    // Verify expected SHA-256 before committing; mismatch discards corrupt `.sff.part`.
-    if let Some(expected) = req.sha256_expected.as_deref() {
-        let actual = hash_file_sha256(&part_path).await?;
-        if !actual.eq_ignore_ascii_case(expected) {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let mut guard = resume_store.lock().await;
-            guard.remove_by_part(&part_path);
-            let _ = guard.save();
-            anyhow::bail!("SHA-256 mismatch on completed resume file (expected {expected}, got {actual})");
-        }
+    // Always verify mandatory SHA-256 before committing; mismatch discards corrupt `.sff.part`.
+    let actual = hash_file_sha256(&part_path).await?;
+    if !actual.eq_ignore_ascii_case(&expected_sha256) {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        let mut guard = resume_store.lock().await;
+        guard.remove_by_part(&part_path);
+        let _ = guard.save();
+        anyhow::bail!(
+            "SHA-256 mismatch on completed resume file (expected {expected_sha256}, got {actual})"
+        );
     }
 
     finalize_part(&part_path, &final_path).await?;
@@ -443,12 +510,15 @@ async fn handle_resume_conn(
     Ok(())
 }
 
-/// Send a file via SFF's resumable protocol, automatically skipping ahead to the
+/// Send a file via SFF's mTLS resumable protocol, automatically skipping ahead to the
 /// server's saved offset when resuming after an interrupted transfer.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_file_resumable(
+    identity: &DeviceIdentity,
     addr: &str,
+    expected_fingerprint: Option<&str>,
+    pin: Option<&str>,
     path: &Path,
-    peer_fingerprint: Option<String>,
     interface: Option<String>,
     max_bytes_this_attempt: Option<u64>,
     on_progress: impl Fn(u64, u64, f64, f64, Option<f64>),
@@ -464,18 +534,17 @@ pub async fn send_file_resumable(
     let sha256_expected = hash_file_sha256(path).await?;
     let transfer_id = format!("{}-{file_name}-{total_bytes}", &sha256_expected[..12]);
 
-    let stream = TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("failed to connect to resume server {addr}"))?;
-    let (read_half, mut write_half) = stream.into_split();
+    let stream = connect_sidecar_tls(addr, identity, expected_fingerprint).await?;
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
     let req = serde_json::to_string(&ResumeRequest {
         transfer_id,
-        peer_fingerprint,
+        peer_fingerprint: Some(identity.fingerprint.clone()),
         file_name,
         total_bytes,
         sha256_expected: Some(sha256_expected),
+        pin: pin.map(str::to_string),
     })?;
     write_half.write_all(format!("{req}\n").as_bytes()).await?;
     write_half.flush().await?;
@@ -486,14 +555,27 @@ pub async fn send_file_resumable(
         anyhow::bail!("resume server closed before sending ack");
     }
     let ack: ResumeAck = serde_json::from_str(ack_line.trim()).context("invalid resume ack")?;
-    if ack.status == "skip_identical" {
-        return Ok(ResumeSendResult {
-            resumed_from: total_bytes,
-            bytes_sent_this_attempt: 0,
-            total_bytes,
-            skipped_identical: true,
-            average_bps: 0.0,
-        });
+    match ack.status.as_str() {
+        "skip_identical" => {
+            return Ok(ResumeSendResult {
+                resumed_from: total_bytes,
+                bytes_sent_this_attempt: 0,
+                total_bytes,
+                skipped_identical: true,
+                average_bps: 0.0,
+            });
+        }
+        "fresh" | "resume" => {}
+        other => {
+            anyhow::bail!("resume server rejected transfer: {other}");
+        }
+    }
+    if ack.offset > total_bytes {
+        anyhow::bail!(
+            "resume server returned invalid offset {} > total_bytes {}",
+            ack.offset,
+            total_bytes
+        );
     }
 
     let mut file = tokio::fs::File::open(path).await?;

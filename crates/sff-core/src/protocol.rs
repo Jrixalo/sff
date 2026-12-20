@@ -171,12 +171,16 @@ fn make_client(
     }
 }
 
-fn is_https_fallback_eligible(err: &ClientError) -> bool {
+fn is_https_fallback_eligible(err: &ClientError, expected_fingerprint: Option<&str>) -> bool {
+    if expected_fingerprint.is_some() || err.is_tls_cert_error() {
+        return false;
+    }
     err.is_unreachable()
 }
 
-/// Probe a peer over HTTPS (or HTTP), falling back to HTTP if allowed and HTTPS fails.
-pub async fn probe_peer(
+/// Probe a peer over HTTPS (or HTTP), returning `(PeerRecord, mtls_verified)`.
+/// Never falls back to HTTP on TLS certificate/pinning errors.
+pub async fn probe_peer_verified(
     identity: &DeviceIdentity,
     ip: &str,
     port: u16,
@@ -184,7 +188,7 @@ pub async fn probe_peer(
     http_fallback: bool,
     timeout: Duration,
     local_port: u16,
-) -> Result<PeerRecord> {
+) -> Result<(PeerRecord, bool)> {
     let attempts: Vec<ProtocolType> = match (preferred_protocol, http_fallback) {
         (ProtocolType::Https, true) => vec![ProtocolType::Https, ProtocolType::Http],
         (p, _) => vec![p],
@@ -196,31 +200,39 @@ pub async fn probe_peer(
         let payload = identity.to_register_dto_v2(local_port, proto, false);
         match client.register(proto, ip, port, payload).await {
             Ok(res) => {
-                let fp = res.cert_fingerprint.or_else(|| {
-                    if res.body.fingerprint.is_empty() {
-                        None
-                    } else {
-                        Some(res.body.fingerprint.to_uppercase())
-                    }
-                });
-                return Ok(PeerRecord {
-                    alias: res.body.alias,
-                    fingerprint: fp,
-                    ip: ip.to_string(),
-                    port,
-                    protocol: proto,
-                    device_model: res.body.device_model,
-                    pinned: false,
-                    trusted: false,
-                    auto_accept: false,
-                    save_dir: None,
-                    last_seen_unix: now_unix(),
-                });
+                let verified = proto == ProtocolType::Https && res.cert_fingerprint.is_some();
+                let fp = if proto == ProtocolType::Https {
+                    res.cert_fingerprint.or_else(|| {
+                        if res.body.fingerprint.is_empty() {
+                            None
+                        } else {
+                            Some(res.body.fingerprint.to_uppercase())
+                        }
+                    })
+                } else {
+                    None
+                };
+                return Ok((
+                    PeerRecord {
+                        alias: res.body.alias,
+                        fingerprint: fp,
+                        ip: ip.to_string(),
+                        port,
+                        protocol: proto,
+                        device_model: res.body.device_model,
+                        pinned: false,
+                        trusted: false,
+                        auto_accept: false,
+                        save_dir: None,
+                        last_seen_unix: now_unix(),
+                    },
+                    verified,
+                ));
             }
             Err(err) => {
                 let can_fallback = proto == ProtocolType::Https
                     && http_fallback
-                    && is_https_fallback_eligible(&err);
+                    && is_https_fallback_eligible(&err, None);
                 last_err = Some(err);
                 if !can_fallback {
                     break;
@@ -233,6 +245,29 @@ pub async fn probe_peer(
         "failed to reach peer {ip}:{port}: {}",
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
+}
+
+/// Probe a peer over HTTPS (or HTTP), falling back to HTTP if allowed and HTTPS fails.
+pub async fn probe_peer(
+    identity: &DeviceIdentity,
+    ip: &str,
+    port: u16,
+    preferred_protocol: ProtocolType,
+    http_fallback: bool,
+    timeout: Duration,
+    local_port: u16,
+) -> Result<PeerRecord> {
+    probe_peer_verified(
+        identity,
+        ip,
+        port,
+        preferred_protocol,
+        http_fallback,
+        timeout,
+        local_port,
+    )
+    .await
+    .map(|(rec, _)| rec)
 }
 
 /// Run UDP multicast (`224.0.0.167:53317` + IPv6 `ff12::fd3a:e420`) discovery for `duration`,
@@ -291,7 +326,7 @@ pub async fn discover_peers_v2(
                         }
                         _ => ip.to_string(),
                     };
-                    let rec = match probe_peer(
+                    let (rec, verified) = match probe_peer_verified(
                         identity,
                         &ip_str,
                         message.port,
@@ -302,26 +337,29 @@ pub async fn discover_peers_v2(
                     )
                     .await
                     {
-                        Ok(r) => r,
-                        Err(_) => PeerRecord {
-                            alias: message.alias,
-                            fingerprint: if message.fingerprint.is_empty() {
-                                None
-                            } else {
-                                Some(message.fingerprint.to_uppercase())
+                        Ok(pair) => pair,
+                        Err(_) => (
+                            PeerRecord {
+                                alias: message.alias,
+                                fingerprint: if message.fingerprint.is_empty() {
+                                    None
+                                } else {
+                                    Some(message.fingerprint.to_uppercase())
+                                },
+                                ip: ip_str,
+                                port: message.port,
+                                protocol: message.protocol,
+                                device_model: message.device_model,
+                                pinned: false,
+                                trusted: false,
+                                auto_accept: false,
+                                save_dir: None,
+                                last_seen_unix: now_unix(),
                             },
-                            ip: ip_str,
-                            port: message.port,
-                            protocol: message.protocol,
-                            device_model: message.device_model,
-                            pinned: false,
-                            trusted: false,
-                            auto_accept: false,
-                            save_dir: None,
-                            last_seen_unix: now_unix(),
-                        },
+                            false,
+                        ),
                     };
-                    store.upsert(rec.clone());
+                    store.upsert_with_verification(rec.clone(), verified);
                     discovered.push(rec);
                 }
                 Some(MulticastEvent::SocketsFailed) | None => break,
@@ -379,7 +417,13 @@ pub async fn send_files_v2(
         files_map.insert(id, dto);
     }
 
-    let attempts: Vec<ProtocolType> = match (opts.protocol, opts.http_fallback) {
+    if opts.expected_fingerprint.is_some() && opts.protocol == ProtocolType::Http {
+        anyhow::bail!("refusing plaintext HTTP send when a peer fingerprint is pinned");
+    }
+
+    // Never allow silent HTTPS -> HTTP downgrade when a peer fingerprint is pinned.
+    let allow_http_fallback = opts.http_fallback && opts.expected_fingerprint.is_none();
+    let attempts: Vec<ProtocolType> = match (opts.protocol, allow_http_fallback) {
         (ProtocolType::Https, true) => vec![ProtocolType::Https, ProtocolType::Http],
         (p, _) => vec![p],
     };
@@ -405,7 +449,9 @@ pub async fn send_files_v2(
             Ok(res) => {
                 chosen_proto = proto;
                 public_key = res.public_key;
-                if let Some(fp) = res.cert_fingerprint {
+                if proto == ProtocolType::Http {
+                    peer_fp = None;
+                } else if let Some(fp) = res.cert_fingerprint {
                     peer_fp = Some(fp);
                 }
                 last_err = None;
@@ -413,8 +459,8 @@ pub async fn send_files_v2(
             }
             Err(err) => {
                 let can_fallback = proto == ProtocolType::Https
-                    && opts.http_fallback
-                    && is_https_fallback_eligible(&err);
+                    && allow_http_fallback
+                    && is_https_fallback_eligible(&err, opts.expected_fingerprint.as_deref());
                 last_err = Some(err);
                 if !can_fallback {
                     break;
@@ -573,6 +619,19 @@ impl RunningReceiveServer {
     }
 }
 
+#[derive(Debug)]
+pub struct IncomingTransferPrompt {
+    pub session_id: String,
+    pub sender_alias: String,
+    pub sender_ip: String,
+    pub sender_fingerprint: Option<String>,
+    pub sender_verified: bool,
+    pub protocol: ProtocolType,
+    pub file_names: Vec<String>,
+    pub total_bytes: u64,
+    pub respond_tx: oneshot::Sender<bool>,
+}
+
 /// Start a dual-stack Protocol v2.2 receive server (with optional UDP multicast)
 /// that stages incoming uploads to `.sff.part`, verifies SHA-256 + computes BLAKE3,
 /// and atomically renames into `save_dir`.
@@ -581,6 +640,18 @@ pub async fn start_receive_server(
     opts: ReceiveServerOptions,
     peer_store: Option<Arc<Mutex<PeerStore>>>,
     received_tx: Option<mpsc::Sender<ReceivedFile>>,
+) -> Result<RunningReceiveServer> {
+    start_receive_server_with_approval(identity, opts, peer_store, received_tx, None).await
+}
+
+/// Like [`start_receive_server`], with an optional interactive approval channel for
+/// untrusted senders when `auto_accept` is `false`.
+pub async fn start_receive_server_with_approval(
+    identity: Arc<DeviceIdentity>,
+    opts: ReceiveServerOptions,
+    peer_store: Option<Arc<Mutex<PeerStore>>>,
+    received_tx: Option<mpsc::Sender<ReceivedFile>>,
+    approval_tx: Option<mpsc::Sender<IncomingTransferPrompt>>,
 ) -> Result<RunningReceiveServer> {
     tokio::fs::create_dir_all(&opts.save_dir)
         .await
@@ -651,7 +722,7 @@ pub async fn start_receive_server(
                                 }
                                 _ => ip.to_string(),
                             };
-                            if let Ok(rec) = probe_peer(
+                            if let Ok((rec, verified)) = probe_peer_verified(
                                 &mc_id,
                                 &ip_str,
                                 message.port,
@@ -665,7 +736,7 @@ pub async fn start_receive_server(
                                 tracing::info!("Discovered peer {} ({}:{})", rec.alias, rec.ip, rec.port);
                                 if let Some(store) = &mc_store {
                                     let mut guard = store.lock().await;
-                                    guard.upsert(rec);
+                                    guard.upsert_with_verification(rec, verified);
                                     let _ = guard.save();
                                 }
                             } else {
@@ -689,32 +760,41 @@ pub async fn start_receive_server(
     let auto_accept = opts.auto_accept;
     let conflict_policy = opts.conflict_policy;
     let iface_label = opts.pin_interface.clone();
+    let server_protocol = opts.protocol;
 
     let event_task = tokio::spawn(async move {
-        let mut planned_dests: HashMap<(String, String), PathBuf> = HashMap::new();
+        let planned_dests: Arc<Mutex<HashMap<(String, String), PathBuf>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         while let Some(evt) = event_rx.recv().await {
             match evt {
-                ServerEventV2::Register { ip, info } => {
+                ServerEventV2::Register {
+                    ip,
+                    info,
+                    fingerprint_verified,
+                } => {
                     tracing::info!("Register from {} ({ip}:{})", info.alias, info.port);
                     if let Some(store) = &peer_store {
                         let mut guard = store.lock().await;
-                        guard.upsert(PeerRecord {
-                            alias: info.alias,
-                            fingerprint: if info.fingerprint.is_empty() {
-                                None
-                            } else {
-                                Some(info.fingerprint.to_uppercase())
+                        guard.upsert_with_verification(
+                            PeerRecord {
+                                alias: info.alias,
+                                fingerprint: if info.fingerprint.is_empty() {
+                                    None
+                                } else {
+                                    Some(info.fingerprint.to_uppercase())
+                                },
+                                ip: ip.to_string(),
+                                port: info.port,
+                                protocol: info.protocol,
+                                device_model: info.device_model,
+                                pinned: false,
+                                trusted: false,
+                                auto_accept: false,
+                                save_dir: None,
+                                last_seen_unix: now_unix(),
                             },
-                            ip: ip.to_string(),
-                            port: info.port,
-                            protocol: info.protocol,
-                            device_model: info.device_model,
-                            pinned: false,
-                            trusted: false,
-                            auto_accept: false,
-                            save_dir: None,
-                            last_seen_unix: now_unix(),
-                        });
+                            fingerprint_verified,
+                        );
                         let _ = guard.save();
                     }
                 }
@@ -723,21 +803,117 @@ pub async fn start_receive_server(
                     ip,
                     info,
                     sender_fingerprint,
+                    sender_fingerprint_verified,
                     files,
                     decision_tx,
                     ..
                 } => {
+                    // Only cryptographically verified mTLS fingerprints may trigger
+                    // trusted auto-accept or per-device save folders.
+                    let verified_fp = if sender_fingerprint_verified {
+                        sender_fingerprint.as_deref()
+                    } else {
+                        None
+                    };
                     let (allowed, dest_dir) = if let Some(store) = &peer_store {
                         let guard = store.lock().await;
-                        let allowed = guard
-                            .should_auto_accept(sender_fingerprint.as_deref(), auto_accept);
-                        let dir = guard.save_dir_for(sender_fingerprint.as_deref(), &save_dir);
+                        let allowed = guard.should_auto_accept(verified_fp, auto_accept);
+                        let dir = guard.save_dir_for(verified_fp, &save_dir);
                         (allowed, dir)
                     } else {
                         (auto_accept, save_dir.clone())
                     };
 
                     if !allowed {
+                        if let Some(prompt_tx) = approval_tx.clone() {
+                            let planned = planned_dests.clone();
+                            let dest_dir_owned = dest_dir.clone();
+                            let sender_alias = info.alias.clone();
+                            let sender_ip = ip.to_string();
+                            let sender_fp = if sender_fingerprint_verified {
+                                sender_fingerprint.clone()
+                            } else {
+                                None
+                            };
+                            let mut file_names: Vec<String> =
+                                files.values().map(|f| f.file_name.clone()).collect();
+                            file_names.sort();
+                            let total_bytes: u64 = files.values().map(|f| f.size).sum();
+
+                            tokio::spawn(async move {
+                                let (respond_tx, respond_rx) = oneshot::channel();
+                                let prompt = IncomingTransferPrompt {
+                                    session_id: session_id.clone(),
+                                    sender_alias: sender_alias.clone(),
+                                    sender_ip: sender_ip.clone(),
+                                    sender_fingerprint: sender_fp,
+                                    sender_verified: sender_fingerprint_verified,
+                                    protocol: server_protocol,
+                                    file_names,
+                                    total_bytes,
+                                    respond_tx,
+                                };
+                                if prompt_tx.send(prompt).await.is_err() {
+                                    let _ = decision_tx.send(PrepareUploadDecisionV2::Decline);
+                                    return;
+                                }
+                                let accepted = respond_rx.await.unwrap_or(false);
+                                if !accepted {
+                                    tracing::info!(
+                                        "User declined session {session_id} from {sender_alias} ({sender_ip})"
+                                    );
+                                    let _ = decision_tx.send(PrepareUploadDecisionV2::Decline);
+                                    return;
+                                }
+                                let _ = tokio::fs::create_dir_all(&dest_dir_owned).await;
+                                let mut accepted_ids = HashSet::new();
+                                let mut skipped = 0usize;
+                                for (file_id, file) in &files {
+                                    let safe_name = sanitize(&file.file_name, Rules::Windows);
+                                    let candidate = dest_dir_owned.join(&safe_name);
+                                    match resolve_destination(
+                                        &candidate,
+                                        file.sha256.as_deref(),
+                                        Some(file.size),
+                                        conflict_policy,
+                                    )
+                                    .await
+                                    {
+                                        Ok(DestinationDecision::SkipIdentical {
+                                            existing, ..
+                                        }) => {
+                                            skipped += 1;
+                                            tracing::info!(
+                                                "Skipping identical file: {}",
+                                                existing.display()
+                                            );
+                                        }
+                                        Ok(DestinationDecision::WriteTo(final_dest)) => {
+                                            planned.lock().await.insert(
+                                                (session_id.clone(), file_id.clone()),
+                                                final_dest,
+                                            );
+                                            accepted_ids.insert(file_id.clone());
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "Failed to resolve destination path (error kind: {:?})",
+                                                err.kind()
+                                            );
+                                        }
+                                    }
+                                }
+                                tracing::info!(
+                                    "User accepted session {session_id} from {sender_alias} ({sender_ip}) -> {} (accept={}, skip_identical={skipped})",
+                                    dest_dir_owned.display(),
+                                    accepted_ids.len()
+                                );
+                                let _ =
+                                    decision_tx.send(PrepareUploadDecisionV2::Accept(accepted_ids));
+                            });
+                            continue;
+                        }
+
                         tracing::info!(
                             "Declining session {session_id} from {} ({ip}) — not trusted/auto-accept (pass --yes or trust peer)",
                             info.alias
@@ -765,7 +941,10 @@ pub async fn start_receive_server(
                                 tracing::info!("Skipping identical file: {}", existing.display());
                             }
                             Ok(DestinationDecision::WriteTo(final_dest)) => {
-                                planned_dests.insert((session_id.clone(), file_id.clone()), final_dest);
+                                planned_dests
+                                    .lock()
+                                    .await
+                                    .insert((session_id.clone(), file_id.clone()), final_dest);
                                 accepted_ids.insert(file_id.clone());
                             }
                             Err(err) => {
@@ -791,6 +970,8 @@ pub async fn start_receive_server(
                 } => {
                     let safe_name = sanitize(&file.file_name, Rules::Windows);
                     let final_dest = planned_dests
+                        .lock()
+                        .await
                         .remove(&(session_id.clone(), file_id))
                         .unwrap_or_else(|| save_dir.join(&safe_name));
                     let part_path = part_path_for(&final_dest);

@@ -13,3 +13,7 @@ pub mod webrtc;
 #[cfg(feature = "http")]
 pub use reqwest;
 pub use serde_json;
+#[cfg(feature = "http")]
+pub use socket2;
+#[cfg(feature = "http")]
+pub use tokio_rustls;

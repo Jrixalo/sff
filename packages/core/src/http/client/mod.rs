@@ -50,15 +50,50 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    /// Whether this error represents a TLS certificate or pinning failure.
+    ///
+    /// Certificate errors must never trigger a plaintext HTTP fallback.
+    pub fn is_tls_cert_error(&self) -> bool {
+        use std::error::Error as StdError;
+        let mut current: Option<&(dyn StdError + 'static)> = Some(self);
+        while let Some(err) = current {
+            if let Some(tls_err) = err.downcast_ref::<rustls::Error>() {
+                return matches!(
+                    tls_err,
+                    rustls::Error::InvalidCertificate(_)
+                        | rustls::Error::NoCertificatesPresented
+                        | rustls::Error::AlertReceived(
+                            rustls::AlertDescription::BadCertificate
+                                | rustls::AlertDescription::UnsupportedCertificate
+                                | rustls::AlertDescription::CertificateRevoked
+                                | rustls::AlertDescription::CertificateExpired
+                                | rustls::AlertDescription::CertificateUnknown
+                                | rustls::AlertDescription::UnknownCA
+                                | rustls::AlertDescription::AccessDenied
+                                | rustls::AlertDescription::BadCertificateStatusResponse
+                                | rustls::AlertDescription::BadCertificateHashValue
+                        )
+                );
+            }
+            current = err.source();
+        }
+        let msg = self.to_string().to_ascii_lowercase();
+        msg.contains("fingerprint mismatch")
+            || msg.contains("invalid peer certificate")
+            || msg.contains("server certificate is not valid")
+    }
+
     /// Whether the request got no response: the connection could not be
     /// established (refused, timed out, failed TLS handshake) or broke
     /// before the peer answered.
     ///
-    /// `false` for every error that leaves open whether the peer was
-    /// reached, and for a peer that answered with an error status or with a
-    /// body that could not be read: it was reached just as well as one that
-    /// answered properly.
+    /// `false` for TLS certificate/pinning failures, for every error that
+    /// leaves open whether the peer was reached, and for a peer that answered
+    /// with an error status or with a body that could not be read.
     pub fn is_unreachable(&self) -> bool {
+        if self.is_tls_cert_error() {
+            return false;
+        }
         matches!(self, ClientError::Reqwest(err) if !err.is_body() && !err.is_decode())
     }
 }

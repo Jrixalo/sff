@@ -18,8 +18,8 @@ use sff_core::logging::{LogHandle, SffLogLayer, default_log_dir};
 use sff_core::net_diag::{FirewallStatus, collect_diagnostics};
 use sff_core::peers::{PeerRecord, PeerStore, now_unix, parse_peer_addr};
 use sff_core::protocol::{
-    ReceiveServerOptions, RunningReceiveServer, SendOptions, discover_peers_v2, send_files_v2,
-    start_receive_server,
+    IncomingTransferPrompt, ReceiveServerOptions, RunningReceiveServer, SendOptions,
+    discover_peers_v2, send_files_v2, start_receive_server_with_approval,
 };
 use sff_core::settings::Settings;
 use sff_core::stats::{format_bytes_mb, format_eta, format_speed_mbps};
@@ -35,7 +35,15 @@ use tracing_subscriber::prelude::*;
 const THEME_CSS: &str = include_str!("style.css");
 const APP_MARK_SVG: &[u8] = include_bytes!("../../../assets/sff-mark.svg");
 
-type SendOutcome = (usize, u64, f64, String, Vec<PathBuf>, Option<String>);
+type SendOutcome = (
+    usize,
+    u64,
+    f64,
+    String,
+    Vec<PathBuf>,
+    Option<String>,
+    ProtocolType,
+);
 
 enum UiEvent {
     PeersDiscovered {
@@ -61,6 +69,7 @@ enum UiEvent {
         multicast: bool,
         error: Option<String>,
     },
+    IncomingTransfer(IncomingTransferPrompt),
     FileReceived {
         file_name: String,
         path: PathBuf,
@@ -794,16 +803,26 @@ fn build_ui(
 
     let auto_accept_row = adw::SwitchRow::builder()
         .title("Auto-accept all senders")
-        .subtitle("Trusted peers with auto-accept are always accepted over mTLS")
+        .subtitle(
+            "Off asks before accepting untrusted senders; trusted peers with auto-accept are always accepted over mTLS",
+        )
         .active(settings.borrow().auto_accept_all)
         .build();
     {
         let s = settings.clone();
+        let ov = toast_overlay.clone();
         auto_accept_row.connect_active_notify(move |row| {
+            let active = row.is_active();
             let mut g = s.borrow_mut();
-            g.auto_accept_all = row.is_active();
+            g.auto_accept_all = active;
             if let Some(cfg) = config_dir() {
                 let _ = g.save(&cfg);
+            }
+            if active {
+                show_toast(
+                    &ov,
+                    "Warning: auto-accepting incoming files from any LAN sender",
+                );
             }
         });
     }
@@ -1110,25 +1129,34 @@ fn build_ui(
             };
             let mut store_tmp = PeerStore::default();
             store_tmp.peers = peers;
-            let (ip, label) = if let Some(p) = store_tmp.resolve(&target) {
-                (p.ip.clone(), p.alias.clone())
+            let (ip, label, expected_fp) = if let Some(p) = store_tmp.resolve(&target) {
+                (p.ip.clone(), p.alias.clone(), p.fingerprint.clone())
             } else {
                 match parse_peer_addr(&target, DEFAULT_FAST_PORT) {
-                    Ok((ip, _)) => (ip.clone(), ip),
+                    Ok((ip, _)) => (ip.clone(), ip, None),
                     Err(e) => {
                         show_toast(&ov, &format!("Invalid target: {e}"));
                         return;
                     }
                 }
             };
+            let Some(expected_fp) = expected_fp else {
+                show_toast(
+                    &ov,
+                    "Clipboard send requires a peer with a known SHA-256 fingerprint (discover or pin peer first)",
+                );
+                return;
+            };
+            let Some(id) = id_opt else {
+                show_toast(&ov, "Device identity unavailable");
+                return;
+            };
             let addr = if ip.contains(':') && !ip.starts_with('[') {
                 format!("[{ip}]:{DEFAULT_FAST_PORT}")
             } else {
                 format!("{ip}:{DEFAULT_FAST_PORT}")
             };
-            let alias = id_opt
-                .map(|id| id.alias.clone())
-                .unwrap_or_else(|| "SFF".to_string());
+            let alias = id.alias.clone();
             let Some(display) = gdk::Display::default() else {
                 show_toast(&ov, "Clipboard unavailable");
                 return;
@@ -1142,11 +1170,24 @@ fn build_ui(
                         let len = body.len();
                         let tx2 = tx.clone();
                         let label2 = label.clone();
+                        let id2 = id.clone();
+                        let fp2 = expected_fp.clone();
                         rt.spawn(async move {
-                            let r = send_text_fast(&addr, &alias, &body)
-                                .await
-                                .map(|()| format!("Sent {len} bytes of clipboard text to {label2}"))
-                                .map_err(|e| e.to_string());
+                            let r = send_text_fast(
+                                &id2,
+                                &addr,
+                                Some(&fp2),
+                                None,
+                                &alias,
+                                &body,
+                            )
+                            .await
+                            .map(|()| {
+                                format!(
+                                    "Sent {len} bytes of clipboard text over pinned mTLS to {label2}"
+                                )
+                            })
+                            .map_err(|e| e.to_string());
                             let _ = tx2.send(UiEvent::ClipboardFinished { result: r });
                         });
                     }
@@ -1296,13 +1337,14 @@ fn build_ui(
             let tx_prog = tx.clone();
             let sent_paths = files.clone();
             rt.spawn(async move {
+                let allow_fallback = fp.is_none() && proto == ProtocolType::Https;
                 let res = send_files_v2(
                     &id,
                     SendOptions {
                         ip,
                         port,
                         protocol: proto,
-                        http_fallback: true,
+                        http_fallback: allow_fallback,
                         expected_fingerprint: fp,
                         pin: None,
                         local_port: DEFAULT_PORT,
@@ -1328,6 +1370,7 @@ fn build_ui(
                             label,
                             sent_paths,
                             o.peer_fingerprint,
+                            o.protocol_used,
                         )
                     })
                     .map_err(|e| e.to_string());
@@ -1390,7 +1433,8 @@ fn build_ui(
                         .and_then(|d| PeerStore::load(d).ok())
                         .map(|s| Arc::new(TokioMutex::new(s)));
                     let (recv_tx, mut recv_rx) = tokio::sync::mpsc::channel(32);
-                    match start_receive_server(
+                    let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel(16);
+                    match start_receive_server_with_approval(
                         id,
                         ReceiveServerOptions {
                             port: DEFAULT_PORT,
@@ -1404,6 +1448,7 @@ fn build_ui(
                         },
                         peer_store,
                         Some(recv_tx),
+                        Some(approval_tx),
                     )
                     .await
                     {
@@ -1418,6 +1463,14 @@ fn build_ui(
                                 protocol: proto,
                                 multicast: mc,
                                 error: None,
+                            });
+                            let tx_approve = tx.clone();
+                            tokio::spawn(async move {
+                                while let Some(prompt) = approval_rx.recv().await {
+                                    if tx_approve.send(UiEvent::IncomingTransfer(prompt)).is_err() {
+                                        break;
+                                    }
+                                }
                             });
                             while let Some(f) = recv_rx.recv().await {
                                 let _ = tx.send(UiEvent::FileReceived {
@@ -1468,6 +1521,7 @@ fn build_ui(
     // ---------- EVENT PUMP (80 ms GLib loop) ----------
     let st_pump = state.clone();
     let app_pump = app.clone();
+    let win_pump = window.clone();
     let ov_pump = toast_overlay.clone();
     let pl_pump = peers_list.clone();
     let te_pump = target_entry.clone();
@@ -1523,14 +1577,19 @@ fn build_ui(
                     sb_pump.set_sensitive(true);
                     st_pump.borrow_mut().sending = false;
                     match result {
-                        Ok((count, bytes, avg_bps, label, paths, _fp)) => {
+                        Ok((count, bytes, avg_bps, label, paths, _fp, proto_used)) => {
                             pb_pump.set_fraction(1.0);
                             if count == 0 {
                                 sl_pump.set_text("Skipped identical (0 bytes sent)");
                                 show_toast(&ov_pump, "Skipped identical file(s)");
                             } else {
+                                let proto_note = if proto_used == ProtocolType::Http {
+                                    " via unencrypted HTTP (no TLS pinning)"
+                                } else {
+                                    " via HTTPS"
+                                };
                                 let msg = format!(
-                                    "Sent {count} file(s) ({}) to {label} at {}",
+                                    "Sent {count} file(s) ({}) to {label}{proto_note} at {}",
                                     format_bytes_mb(bytes),
                                     format_speed_mbps(avg_bps)
                                 );
@@ -1610,6 +1669,68 @@ fn build_ui(
                             show_toast(&ov_pump, "Stopped listening");
                         }
                     }
+                }
+                UiEvent::IncomingTransfer(prompt) => {
+                    let verify_line = if prompt.sender_verified {
+                        let short_fp: String = prompt
+                            .sender_fingerprint
+                            .as_deref()
+                            .unwrap_or("")
+                            .chars()
+                            .take(16)
+                            .collect();
+                        format!("mTLS verified ({short_fp}…)")
+                    } else {
+                        format!(
+                            "Unverified sender ({} — no mTLS certificate)",
+                            prompt.protocol.as_str()
+                        )
+                    };
+                    let preview_limit = 5usize;
+                    let mut preview: Vec<String> = prompt
+                        .file_names
+                        .iter()
+                        .take(preview_limit)
+                        .cloned()
+                        .collect();
+                    if prompt.file_names.len() > preview_limit {
+                        preview.push(format!(
+                            "… and {} more",
+                            prompt.file_names.len() - preview_limit
+                        ));
+                    }
+                    let body = format!(
+                        "From: {} ({})\nSecurity: {verify_line}\nFiles: {} ({})\n\n{}",
+                        prompt.sender_alias,
+                        prompt.sender_ip,
+                        prompt.file_names.len(),
+                        format_bytes_mb(prompt.total_bytes),
+                        preview.join("\n")
+                    );
+                    let dialog = adw::MessageDialog::builder()
+                        .transient_for(&win_pump)
+                        .modal(true)
+                        .heading("Incoming Transfer Request")
+                        .body(body)
+                        .build();
+                    dialog.add_response("decline", "Decline");
+                    dialog.add_response("accept", "Accept");
+                    dialog.set_default_response(Some("decline"));
+                    dialog.set_close_response("decline");
+                    dialog.set_response_appearance("accept", adw::ResponseAppearance::Suggested);
+                    let responder = Rc::new(RefCell::new(Some(prompt.respond_tx)));
+                    let ov_dlg = ov_pump.clone();
+                    let alias_dlg = prompt.sender_alias.clone();
+                    dialog.connect_response(None, move |_, resp| {
+                        let accepted = resp == "accept";
+                        if let Some(tx) = responder.borrow_mut().take() {
+                            let _ = tx.send(accepted);
+                        }
+                        if !accepted {
+                            show_toast(&ov_dlg, &format!("Declined transfer from {alias_dlg}"));
+                        }
+                    });
+                    dialog.present();
                 }
                 UiEvent::FileReceived {
                     file_name,

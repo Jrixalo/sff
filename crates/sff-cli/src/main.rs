@@ -23,6 +23,7 @@ use sff_core::resume::{
     DEFAULT_RESUME_PORT, ResumeStore, send_file_resumable, start_resume_server,
 };
 use sff_core::settings::Settings;
+use sff_core::sidecar_tls::SidecarAuthConfig;
 use sff_core::stats::{format_bytes_mb, format_eta, format_speed_mbps};
 use sff_core::sysinfo::collect_system_info;
 use sff_core::updater::{
@@ -93,7 +94,7 @@ enum Commands {
         #[command(subcommand)]
         action: ResumeCommands,
     },
-    /// Send an instant UTF-8 text or clipboard snippet via `sff-v1`.
+    /// Send an instant UTF-8 text or clipboard snippet via experimental mTLS `sff-v1`.
     Text {
         /// Target peer alias, fingerprint prefix, IPv4, or [IPv6]:port.
         target: String,
@@ -102,6 +103,15 @@ enum Commands {
         /// `sff-v1` port on the target peer.
         #[arg(long, default_value_t = DEFAULT_FAST_PORT)]
         fast_port: u16,
+        /// Optional PIN required by the receiving peer.
+        #[arg(long)]
+        pin: Option<String>,
+        /// Expected SHA-256 fingerprint of the target peer for TLS pinning.
+        #[arg(long)]
+        fingerprint: Option<String>,
+        /// Allow unpinned TOFU TLS connection when target has no stored SHA-256 fingerprint.
+        #[arg(long)]
+        allow_unpinned: bool,
     },
     /// Install `.desktop`, SVG icon, `systemd --user` service, and detected file-manager actions (no sudo).
     InstallDesktop {
@@ -180,10 +190,10 @@ enum Commands {
         /// Auto-accept incoming transfers from all senders (not just trusted peers).
         #[arg(long, short = 'y')]
         yes: bool,
-        /// Enable the SFF offset-based resumable transfer listener on this TCP port.
+        /// [Experimental, disabled by default] Enable the mTLS offset-based resumable listener on this TCP port.
         #[arg(long)]
         resume_port: Option<u16>,
-        /// Enable the `sff-v1` fast mode listener (parallel streams, folder batch, instant text).
+        /// [Experimental, disabled by default] Enable the mTLS `sff-v1` fast mode listener (parallel streams, folder batch, instant text).
         #[arg(long)]
         fast_port: Option<u16>,
     },
@@ -230,10 +240,10 @@ enum Commands {
         /// Disable automatic HTTP fallback if HTTPS is unreachable.
         #[arg(long)]
         no_http_fallback: bool,
-        /// Send via SFF's offset-based resumable listener on this port (e.g. 53318).
+        /// [Experimental] Send via SFF's mTLS offset-based resumable listener on this port (e.g. 53318).
         #[arg(long)]
         resume_port: Option<u16>,
-        /// Send via `sff-v1` fast mode listener (parallel streams / batched folders).
+        /// [Experimental] Send via mTLS `sff-v1` fast mode listener (parallel streams / batched folders).
         #[arg(long)]
         fast_port: Option<u16>,
         /// Parallel TCP stream count for large files in `sff-v1` fast mode.
@@ -583,17 +593,44 @@ async fn main() -> Result<()> {
             target,
             message,
             fast_port,
+            pin,
+            fingerprint,
+            allow_unpinned,
         } => {
             let id = DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?;
             let store = PeerStore::load(&resolve_data_dir()?)?;
-            let ip = if let Some(peer) = store.resolve(&target) {
-                peer.ip.clone()
+            let (ip, expected_fp) = if let Some(peer) = store.resolve(&target) {
+                (
+                    peer.ip.clone(),
+                    fingerprint.or_else(|| peer.fingerprint.clone()),
+                )
             } else {
-                parse_peer_addr(&target, fast_port)?.0
+                (parse_peer_addr(&target, fast_port)?.0, fingerprint)
             };
+            if expected_fp.is_none() && !allow_unpinned {
+                anyhow::bail!(
+                    "refusing unpinned text/clipboard send to {target}: pass --fingerprint <SHA256>, pin/discover the peer first, or pass --allow-unpinned explicitly"
+                );
+            }
+            if expected_fp.is_none() {
+                eprintln!(
+                    "Warning: sending text/clipboard over unpinned TLS (TOFU); destination identity is not verified."
+                );
+            }
             let addr = format!("{}:{fast_port}", sff_core::protocol::format_url_host(&ip));
-            send_text_fast(&addr, &id.alias, &message).await?;
-            println!("Sent instant text ({} bytes) to {addr}", message.len());
+            send_text_fast(
+                &id,
+                &addr,
+                expected_fp.as_deref(),
+                pin.as_deref(),
+                &id.alias,
+                &message,
+            )
+            .await?;
+            println!(
+                "Sent instant text ({} bytes) over mTLS to {addr}",
+                message.len()
+            );
         }
         Commands::InstallDesktop { all_de, prefix } => {
             let data_home = dirs::data_dir().context("could not resolve XDG data directory")?;
@@ -825,15 +862,22 @@ async fn main() -> Result<()> {
                     protocol,
                     pin_interface: interface.clone(),
                     save_dir: dest_dir.clone(),
-                    pin,
+                    pin: pin.clone(),
                     enable_multicast: !no_multicast,
                     auto_accept: yes,
                     conflict_policy,
                 },
-                Some(store),
+                Some(store.clone()),
                 Some(recv_tx),
             )
             .await?;
+
+            let sidecar_auth = SidecarAuthConfig {
+                identity: id.clone(),
+                pin,
+                auto_accept: yes,
+                peer_store: Some(store),
+            };
 
             let (res_rx_tx, mut res_rx_rx) = mpsc::channel(32);
             let resume_srv = if let Some(rport) = resume_port {
@@ -842,6 +886,7 @@ async fn main() -> Result<()> {
                         rport,
                         dest_dir.clone(),
                         conflict_policy,
+                        sidecar_auth.clone(),
                         resume_store,
                         res_rx_tx,
                     )
@@ -854,7 +899,14 @@ async fn main() -> Result<()> {
             let (fast_tx, mut fast_rx) = mpsc::channel(32);
             let fast_srv = if let Some(fport) = fast_port {
                 Some(
-                    start_fast_server(fport, dest_dir.clone(), conflict_policy, fast_tx).await?,
+                    start_fast_server(
+                        fport,
+                        dest_dir.clone(),
+                        conflict_policy,
+                        sidecar_auth,
+                        fast_tx,
+                    )
+                    .await?,
                 )
             } else {
                 None
@@ -871,10 +923,16 @@ async fn main() -> Result<()> {
             println!("Conflict:    {conflict:?}");
             println!("Auto-accept: {yes} (trusted peers with auto_accept are always accepted)");
             if let Some(rs) = &resume_srv {
-                println!("Resume port: {} (TCP offset-based resume active)", rs.port);
+                println!(
+                    "Resume port: {} (mTLS dual-stack offset-based resume active)",
+                    rs.port
+                );
             }
             if let Some(fs) = &fast_srv {
-                println!("Fast port:   {} (sff-v1 parallel/batch/text active)", fs.port);
+                println!(
+                    "Fast port:   {} (mTLS dual-stack sff-v1 parallel/batch/text active)",
+                    fs.port
+                );
             }
             for url in local_share_urls(protocol, server.port, interface.as_deref()) {
                 println!("Address:     {url}");
@@ -979,6 +1037,20 @@ async fn main() -> Result<()> {
             fast_port,
             streams,
         } => {
+            if fast_port.is_some() && resume_port.is_some() {
+                anyhow::bail!("cannot combine --fast-port and --resume-port in the same send");
+            }
+            if http && (fast_port.is_some() || resume_port.is_some()) {
+                anyhow::bail!(
+                    "--http cannot be combined with --fast-port or --resume-port (sidecars require mTLS)"
+                );
+            }
+            if http && fingerprint.is_some() {
+                anyhow::bail!(
+                    "--http cannot be combined with --fingerprint (TLS pinning requires HTTPS)"
+                );
+            }
+
             let id = DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?;
             let mut store = PeerStore::load(&resolve_data_dir()?)?;
 
@@ -991,7 +1063,11 @@ async fn main() -> Result<()> {
                     } else {
                         peer.protocol
                     },
-                    fingerprint.or_else(|| peer.fingerprint.clone()),
+                    if http {
+                        None
+                    } else {
+                        fingerprint.or_else(|| peer.fingerprint.clone())
+                    },
                 )
             } else {
                 let (ip, dest_port) = parse_peer_addr(&target, port)?;
@@ -1010,17 +1086,33 @@ async fn main() -> Result<()> {
             if let Some(fport) = fast_port {
                 let addr = format!("{}:{fport}", sff_core::protocol::format_url_host(&ip));
                 if paths.len() == 1 && paths[0].is_file() {
-                    let (bytes, used) = send_file_parallel(&addr, &paths[0], streams).await?;
+                    let (bytes, used) = send_file_parallel(
+                        &id,
+                        &addr,
+                        expected_fp.as_deref(),
+                        pin.as_deref(),
+                        &paths[0],
+                        streams,
+                    )
+                    .await?;
                     println!(
-                        "Sent {} ({}) via sff-v1 ({used} stream(s)) to {addr}",
+                        "Sent {} ({}) via mTLS sff-v1 ({used} stream(s)) to {addr}",
                         paths[0].display(),
                         format_bytes_mb(bytes)
                     );
                 } else {
                     let entries = collect_entries(&paths)?;
-                    let (count, total) = send_batch_fast(&addr, &id.alias, &entries).await?;
+                    let (count, total) = send_batch_fast(
+                        &id,
+                        &addr,
+                        expected_fp.as_deref(),
+                        pin.as_deref(),
+                        &id.alias,
+                        &entries,
+                    )
+                    .await?;
                     println!(
-                        "Sent {count} file(s) ({}) batched via sff-v1 to {addr}",
+                        "Sent {count} file(s) ({}) batched via mTLS sff-v1 to {addr}",
                         format_bytes_mb(total)
                     );
                 }
@@ -1032,9 +1124,11 @@ async fn main() -> Result<()> {
                 for path in &paths {
                     let iface_clone = interface.clone();
                     let res = send_file_resumable(
+                        &id,
                         &addr,
+                        expected_fp.as_deref(),
+                        pin.as_deref(),
                         path,
-                        Some(id.fingerprint.clone()),
                         iface_clone.clone(),
                         None,
                         move |done, total, cur_bps, avg_bps, eta| {
@@ -1063,7 +1157,7 @@ async fn main() -> Result<()> {
                         println!("Skipped identical file: {}", path.display());
                     } else {
                         println!(
-                            "Sent {} (resumed from {}, {} sent at {})",
+                            "Sent {} over mTLS (resumed from {}, {} sent at {})",
                             path.display(),
                             format_bytes_mb(res.resumed_from),
                             format_bytes_mb(res.bytes_sent_this_attempt),
@@ -1081,7 +1175,7 @@ async fn main() -> Result<()> {
                     ip: ip.clone(),
                     port: dest_port,
                     protocol: proto,
-                    http_fallback: !no_http_fallback,
+                    http_fallback: !no_http_fallback && expected_fp.is_none(),
                     expected_fingerprint: expected_fp,
                     pin,
                     local_port: DEFAULT_PORT,
@@ -1109,6 +1203,11 @@ async fn main() -> Result<()> {
             )
             .await?;
             eprintln!();
+            if outcome.protocol_used == ProtocolType::Http {
+                eprintln!(
+                    "Warning: transfer used unencrypted HTTP without TLS fingerprint pinning."
+                );
+            }
             if outcome.files_sent == 0 && outcome.total_bytes == 0 {
                 println!("No files needed sending (skipped identical or declined).");
             } else {
@@ -1124,22 +1223,26 @@ async fn main() -> Result<()> {
             }
             if let Some(fp) = outcome.peer_fingerprint {
                 println!("Peer SHA-256: {fp}");
-                store.upsert(sff_core::peers::PeerRecord {
-                    alias: store
-                        .resolve(&target)
-                        .map(|p| p.alias.clone())
-                        .unwrap_or_else(|| ip.clone()),
-                    fingerprint: Some(fp),
-                    ip,
-                    port: dest_port,
-                    protocol: outcome.protocol_used,
-                    device_model: None,
-                    pinned: false,
-                    trusted: false,
-                    auto_accept: false,
-                    save_dir: None,
-                    last_seen_unix: sff_core::peers::now_unix(),
-                });
+                let verified = outcome.protocol_used == ProtocolType::Https;
+                store.upsert_with_verification(
+                    sff_core::peers::PeerRecord {
+                        alias: store
+                            .resolve(&target)
+                            .map(|p| p.alias.clone())
+                            .unwrap_or_else(|| ip.clone()),
+                        fingerprint: Some(fp),
+                        ip,
+                        port: dest_port,
+                        protocol: outcome.protocol_used,
+                        device_model: None,
+                        pinned: false,
+                        trusted: false,
+                        auto_accept: false,
+                        save_dir: None,
+                        last_seen_unix: sff_core::peers::now_unix(),
+                    },
+                    verified,
+                );
                 let _ = store.save();
             }
         }

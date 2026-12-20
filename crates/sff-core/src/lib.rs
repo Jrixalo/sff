@@ -19,6 +19,7 @@ pub mod peers;
 pub mod protocol;
 pub mod resume;
 pub mod settings;
+pub mod sidecar_tls;
 pub mod stats;
 pub mod sysinfo;
 pub mod updater;
