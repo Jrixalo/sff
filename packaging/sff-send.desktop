@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Service
+MimeType=application/octet-stream;inode/directory;
+Actions=SendWithSFF;
+
+[Desktop Action SendWithSFF]
+Name=Send with SFF…
+Icon=io.github.jrixalo.sff
+Exec=sff-gui %F

@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use sff_core::device_cert::DeviceIdentity;
+use sff_core::fast_mode::{
+    DEFAULT_FAST_PORT, DEFAULT_STREAMS, FastEvent, collect_entries, send_batch_fast,
+    send_file_parallel, send_text_fast, start_fast_server,
+};
 use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, config_dir, data_dir};
 use sff_core::integrity::{ConflictPolicy, hash_file_blake3};
 use sff_core::localsend::model::discovery::ProtocolType;
@@ -76,6 +80,18 @@ enum Commands {
         #[command(subcommand)]
         action: ResumeCommands,
     },
+    /// Send an instant UTF-8 text or clipboard snippet via `sff-v1`.
+    Text {
+        /// Target peer alias, fingerprint prefix, IPv4, or [IPv6]:port.
+        target: String,
+        /// Message text to deliver.
+        message: String,
+        /// `sff-v1` port on the target peer.
+        #[arg(long, default_value_t = DEFAULT_FAST_PORT)]
+        fast_port: u16,
+    },
+    /// Install `.desktop`, SVG icon, `systemd --user` service, and Nautilus/Dolphin actions (no sudo).
+    InstallDesktop,
     /// Run the dual-stack Protocol v2.2 receive daemon (`systemd --user` friendly).
     Serve {
         /// TCP/UDP discovery and transfer port.
@@ -105,6 +121,9 @@ enum Commands {
         /// Enable the SFF offset-based resumable transfer listener on this TCP port.
         #[arg(long)]
         resume_port: Option<u16>,
+        /// Enable the `sff-v1` fast mode listener (parallel streams, folder batch, instant text).
+        #[arg(long)]
+        fast_port: Option<u16>,
     },
     /// Share files over the Protocol v2.2 browser reverse-transfer (download) URL.
     Share {
@@ -152,6 +171,12 @@ enum Commands {
         /// Send via SFF's offset-based resumable listener on this port (e.g. 53318).
         #[arg(long)]
         resume_port: Option<u16>,
+        /// Send via `sff-v1` fast mode listener (parallel streams / batched folders).
+        #[arg(long)]
+        fast_port: Option<u16>,
+        /// Parallel TCP stream count for large files in `sff-v1` fast mode.
+        #[arg(long, default_value_t = DEFAULT_STREAMS)]
+        streams: usize,
     },
 }
 
@@ -477,6 +502,64 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Text {
+            target,
+            message,
+            fast_port,
+        } => {
+            let id = DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?;
+            let store = PeerStore::load(&resolve_data_dir()?)?;
+            let ip = if let Some(peer) = store.resolve(&target) {
+                peer.ip.clone()
+            } else {
+                parse_peer_addr(&target, fast_port)?.0
+            };
+            let addr = format!("{}:{fast_port}", sff_core::protocol::format_url_host(&ip));
+            send_text_fast(&addr, &id.alias, &message).await?;
+            println!("Sent instant text ({} bytes) to {addr}", message.len());
+        }
+        Commands::InstallDesktop => {
+            let home = dirs::home_dir().context("could not resolve home directory")?;
+            let apps = home.join(".local/share/applications");
+            let icons = home.join(".local/share/icons/hicolor/scalable/apps");
+            let systemd = home.join(".config/systemd/user");
+            let nautilus = home.join(".local/share/nautilus/scripts");
+            let dolphin = home.join(".local/share/kio/servicemenus");
+
+            for d in [&apps, &icons, &systemd, &nautilus, &dolphin] {
+                std::fs::create_dir_all(d)?;
+            }
+
+            let desktop_src = include_str!("../../../packaging/io.github.jrixalo.sff.desktop");
+            let icon_src = include_str!("../../../assets/sff-mark.svg");
+            let service_src = include_str!("../../../packaging/sff.service");
+            let nautilus_src = include_str!("../../../packaging/nautilus-send-with-sff.sh");
+            let dolphin_src = include_str!("../../../packaging/sff-send.desktop");
+
+            std::fs::write(apps.join("io.github.jrixalo.sff.desktop"), desktop_src)?;
+            std::fs::write(icons.join("io.github.jrixalo.sff.svg"), icon_src)?;
+            std::fs::write(systemd.join("sff.service"), service_src)?;
+
+            let nautilus_dst = nautilus.join("Send with SFF");
+            std::fs::write(&nautilus_dst, nautilus_src)?;
+            let dolphin_dst = dolphin.join("sff-send.desktop");
+            std::fs::write(&dolphin_dst, dolphin_src)?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&nautilus_dst, std::fs::Permissions::from_mode(0o755));
+                let _ = std::fs::set_permissions(&dolphin_dst, std::fs::Permissions::from_mode(0o755));
+            }
+
+            println!("Installed user desktop integration (no sudo):");
+            println!("  {}", apps.join("io.github.jrixalo.sff.desktop").display());
+            println!("  {}", icons.join("io.github.jrixalo.sff.svg").display());
+            println!("  {}", systemd.join("sff.service").display());
+            println!("  {}", nautilus_dst.display());
+            println!("  {}", dolphin_dst.display());
+            println!("Enable background daemon with: systemctl --user enable --now sff.service");
+        }
         Commands::Serve {
             port,
             interface,
@@ -487,6 +570,7 @@ async fn main() -> Result<()> {
             no_multicast,
             yes,
             resume_port,
+            fast_port,
         } => {
             let id = Arc::new(DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?);
             let data = resolve_data_dir()?;
@@ -534,6 +618,15 @@ async fn main() -> Result<()> {
                 None
             };
 
+            let (fast_tx, mut fast_rx) = mpsc::channel(32);
+            let fast_srv = if let Some(fport) = fast_port {
+                Some(
+                    start_fast_server(fport, dest_dir.clone(), conflict_policy, fast_tx).await?,
+                )
+            } else {
+                None
+            };
+
             println!(
                 "{SHORT_NAME} listening on port {} ({}, dual-stack IPv4/IPv6)",
                 server.port,
@@ -546,6 +639,9 @@ async fn main() -> Result<()> {
             println!("Auto-accept: {yes} (trusted peers with auto_accept are always accepted)");
             if let Some(rs) = &resume_srv {
                 println!("Resume port: {} (TCP offset-based resume active)", rs.port);
+            }
+            if let Some(fs) = &fast_srv {
+                println!("Fast port:   {} (sff-v1 parallel/batch/text active)", fs.port);
             }
             for url in local_share_urls(protocol, server.port, interface.as_deref()) {
                 println!("Address:     {url}");
@@ -577,6 +673,20 @@ async fn main() -> Result<()> {
                                 &f.blake3_hex[..f.blake3_hex.len().min(16)]
                             );
                         }
+                        Some(evt) = fast_rx.recv() => {
+                            match evt {
+                                FastEvent::Text { sender_alias, body } => {
+                                    println!("TEXT [{sender_alias}]: {body}");
+                                }
+                                FastEvent::FileSaved { rel_path, bytes, blake3_hex, streams, .. } => {
+                                    println!(
+                                        "RECEIVED [sff-v1 {streams}x] {rel_path} ({}, blake3:{})",
+                                        format_bytes_mb(bytes),
+                                        &blake3_hex[..blake3_hex.len().min(16)]
+                                    );
+                                }
+                            }
+                        }
                         else => break,
                     }
                 }
@@ -584,6 +694,9 @@ async fn main() -> Result<()> {
 
             tokio::signal::ctrl_c().await?;
             println!("\nShutting down...");
+            if let Some(fs) = fast_srv {
+                fs.stop().await;
+            }
             if let Some(rs) = resume_srv {
                 rs.stop().await;
             }
@@ -630,6 +743,8 @@ async fn main() -> Result<()> {
             http,
             no_http_fallback,
             resume_port,
+            fast_port,
+            streams,
         } => {
             let id = DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?;
             let mut store = PeerStore::load(&resolve_data_dir()?)?;
@@ -658,6 +773,26 @@ async fn main() -> Result<()> {
                     fingerprint,
                 )
             };
+
+            if let Some(fport) = fast_port {
+                let addr = format!("{}:{fport}", sff_core::protocol::format_url_host(&ip));
+                if paths.len() == 1 && paths[0].is_file() {
+                    let (bytes, used) = send_file_parallel(&addr, &paths[0], streams).await?;
+                    println!(
+                        "Sent {} ({}) via sff-v1 ({used} stream(s)) to {addr}",
+                        paths[0].display(),
+                        format_bytes_mb(bytes)
+                    );
+                } else {
+                    let entries = collect_entries(&paths)?;
+                    let (count, total) = send_batch_fast(&addr, &id.alias, &entries).await?;
+                    println!(
+                        "Sent {count} file(s) ({}) batched via sff-v1 to {addr}",
+                        format_bytes_mb(total)
+                    );
+                }
+                return Ok(());
+            }
 
             if let Some(rport) = resume_port {
                 let addr = format!("{}:{rport}", sff_core::protocol::format_url_host(&ip));

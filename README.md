@@ -5,7 +5,7 @@
 <p align="center">
   <img src="assets/badge-protocol.svg" alt="Protocol v2.2" height="28">&nbsp;
   <img src="assets/badge-stack.svg" alt="Rust + GTK4" height="28">&nbsp;
-  <img src="assets/badge-tests.svg" alt="18/18 Tests Passing" height="28">&nbsp;
+  <img src="assets/badge-tests.svg" alt="22/22 Tests Passing" height="28">&nbsp;
   <img src="assets/badge-license.svg" alt="Apache-2.0 License" height="28">
 </p>
 
@@ -28,7 +28,7 @@
 
 ---
 
-## Implemented (Milestones 1–3)
+## Implemented (Milestones 1–4)
 
 <table>
   <tr>
@@ -54,7 +54,12 @@
   <tr>
     <td width="40" align="center" valign="top"><img src="assets/icons/share.svg" alt="" width="24" height="24"></td>
     <td><strong>Live GTK4 / libadwaita GUI (<code>sff-gui</code>)</strong><br>
-    Warm frosted-glass theme with zero compositor-specific blur hacks (GNOME, KDE, Hyprland, Sway, X11). <strong>Send</strong> (drag-and-drop, file picker, multicast discovery, live MB/s + ETA bar), <strong>Receive</strong> (listener toggle, save folder, conflict policy, auto-accept/HTTP switches), <strong>History</strong> (searchable <code>history.json</code> + open folder), and <strong>Network</strong> (identity copy, interface pin, firewall check + copyable fix), plus toasts and desktop notifications.</td>
+    Warm frosted-glass theme with zero compositor-specific blur hacks (GNOME, KDE, Hyprland, Sway, X11). <strong>Send</strong> (drag-and-drop, file picker, Wayland <strong>Send Clipboard</strong> button via <code>sff-v1</code>, multicast discovery, live MB/s + ETA bar), <strong>Receive</strong> (listener toggle, save folder, conflict policy, auto-accept/HTTP switches), <strong>History</strong> (searchable <code>history.json</code> + open folder), and <strong>Network</strong> (identity copy, interface pin, firewall check + copyable fix), plus toasts and desktop notifications.</td>
+  </tr>
+  <tr>
+    <td width="40" align="center" valign="top"><img src="assets/icons/protocol.svg" alt="" width="24" height="24"></td>
+    <td><strong>Optional <code>sff-v1</code> fast mode &amp; OS integration</strong><br>
+    Parallel 4-stream offset chunking with <code>BLAKE3</code> verification and atomic rename, recursive batched directory transfers with path-traversal protection, and instant UTF-8 text/clipboard sync on port <code>53319</code> (<code>crates/sff-core/src/fast_mode.rs</code>). Ships user-level Nautilus/Dolphin actions, <code>.desktop</code>, SVG icon, and <code>systemd --user</code> unit installed cleanly via <code>sff install-desktop</code>.</td>
   </tr>
   <tr>
     <td width="40" align="center" valign="top"><img src="assets/icons/diag.svg" alt="" width="24" height="24"></td>
@@ -80,9 +85,11 @@
 | `sff peers discover [--port <53317>] [--interface <name>] [--timeout <3>] [--http] [--no-http-fallback]` | Run UDP multicast discovery (`224.0.0.167` / `ff12::fd3a:e420`), probe responders, and save them to `peers.json`. |
 | `sff resume list` | List paused/resumable `*.sff.part` transfers with saved offset progress. |
 | `sff resume clean [--delete-files]` | Prune stale resume entries (or delete partial files too with `--delete-files`). |
-| `sff serve [--port <53317>] [--interface <name>] [--save-dir <dir>] [--conflict <auto-rename\|skip-identical\|overwrite>] [--pin <pin>] [--http] [--no-multicast] [--yes \| -y] [--resume-port <port>]` | Run the dual-stack Protocol v2.2 receive daemon (`--yes` auto-accepts all; trusted peers with `auto-accept` are always accepted over mTLS). |
+| `sff text <target> <message> [--fast-port <53319>]` | Send an instant UTF-8 text or clipboard snippet over `sff-v1`. |
+| `sff install-desktop` | Install `.desktop`, SVG icon, `systemd --user` service, Nautilus script, and Dolphin KIO menu into XDG user directories (no `sudo`). |
+| `sff serve [--port <53317>] [--interface <name>] [--save-dir <dir>] [--conflict <auto-rename\|skip-identical\|overwrite>] [--pin <pin>] [--http] [--no-multicast] [--yes \| -y] [--resume-port <port>] [--fast-port <port>]` | Run the dual-stack Protocol v2.2 receive daemon (`--yes` auto-accepts all; trusted peers with `auto-accept` are always accepted over mTLS; `--fast-port` enables `sff-v1` fast receive). |
 | `sff share <paths...> [--port <53317>] [--interface <name>] [--pin <pin>] [--http]` | Share files over the Protocol v2.2 browser reverse-transfer download URL (`--http` avoids self-signed browser warnings on trusted LANs). |
-| `sff send <target> <paths...> [--port <53317>] [--interface <name>] [--pin <pin>] [--fingerprint <fp>] [--http] [--no-http-fallback] [--resume-port <port>]` | Send files with live `MB/s` and ETA output; pass `--resume-port` to use offset-based resumable transfers. |
+| `sff send <target> <paths...> [--port <53317>] [--interface <name>] [--pin <pin>] [--fingerprint <fp>] [--http] [--no-http-fallback] [--resume-port <port>] [--fast-port <port>] [--streams <4>]` | Send files with live `MB/s` and ETA output; pass `--resume-port` for offset-based resume or `--fast-port` / `--streams` for `sff-v1` parallel/batch transfers. |
 
 ---
 
@@ -101,6 +108,9 @@ cargo run -p sff-cli -- serve --interface wlp194s0 --conflict skip-identical --r
 # Share a file for browser or curl download
 cargo run -p sff-cli -- share ./file.txt --http
 
+# Install desktop icon, .desktop, systemd --user unit, and Nautilus/Dolphin actions (no sudo)
+cargo run -p sff-cli -- install-desktop
+
 # Launch the native GTK4/libadwaita GUI
 cargo run -p sff-gui
 ```
@@ -111,12 +121,13 @@ cargo run -p sff-gui
 
 ## Verification Status
 
-- **Automated tests (`18/18` passed):**
-  - `12/12` `sff-core` unit tests (`device_cert`, `history`, `integrity` + all 3 `ConflictPolicy` modes, `net_diag`, `peers` trust/auto-accept/save dir, `protocol`, `stats` decimal `MB/s` & ETA)
+- **Automated tests (`22/22` passed):**
+  - `13/13` `sff-core` unit tests (`device_cert`, `fast_mode` path traversal rejection, `history`, `integrity` + all 3 `ConflictPolicy` modes, `net_diag`, `peers` trust/auto-accept/save dir, `protocol`, `stats` decimal `MB/s` & ETA)
   - `3/3` Protocol v2.2 integration tests (`crates/sff-core/tests/protocol_v2.rs`): mTLS HTTPS pinning against upstream `localsend` core, dual-stack IPv6 + HTTP fallback, and browser reverse-transfer download API
   - `3/3` M2 engine integration tests (`crates/sff-core/tests/m2_engine.rs`): simulated Wi-Fi drop + resume from exact saved `1 MiB` offset, `SkipIdentical` zero-byte retransfer over Protocol v2.2, and trusted mTLS auto-accept into custom `save_dir` while untrusted senders are declined
-- **Live checks (Fedora 45, ROG Flow Z13, `wlp194s0`):** `sff id`, `sff diag`, dual-stack `sff serve` + `sff send` (exact `BLAKE3` match), `sff share --http` with `curl`, `sff peers pin/list/unpin`, `sff resume list`, and zero-warning Wayland launch of `sff-gui`.
-- **Interoperability note:** Upstream interoperability has been verified against **`localsend` core's HTTP/TLS server** in-process and live CLI transfers on the same host — not yet against a separate physical LocalSend device (e.g., phone or second computer) on the LAN.
+  - `3/3` M4 `sff-v1` fast-mode integration tests (`crates/sff-core/tests/m4_fast_mode.rs`): 4-stream parallel transfer matching `BLAKE3`, batched recursive directory transfer preserving nested paths, and instant text delivery
+- **Live checks (Fedora 45, ROG Flow Z13, `wlp194s0`):** `sff id`, `sff diag`, dual-stack `sff serve` + `sff send` (exact `BLAKE3` match), `sff share --http` with `curl`, `sff peers pin/list/unpin`, `sff resume list`, `sff install-desktop` (verified in temp `HOME`), and zero-warning Wayland launch of `sff-gui`.
+- **Notes:** Receiving `sff-v1` / clipboard text runs via `sff serve --fast-port` (not yet toggled inside `sff-gui`'s Receive tab). Upstream interoperability has been verified against **`localsend` core's HTTP/TLS server** in-process and live CLI transfers on the same host — not yet against a separate physical LocalSend device (e.g., phone or second computer) on the LAN.
 
 ---
 
@@ -128,8 +139,8 @@ cargo run -p sff-gui
 | **M1** | Protocol v2.2 end-to-end: TLS pinning, peer store, multicast, `serve`/`share`/`send` | Complete |
 | **M2** | Resumable offsets (`resume.json` + `--resume-port`), full `ConflictPolicy`, trusted auto-accept & per-device folders, `MB/s` + ETA | Complete |
 | **M3** | Live `sff-gui` (`Send`/`Receive`/`History`/`Network`), warm frosted-glass theme, toasts & notifications *(optional tray icon follow-up)* | Complete |
-| **M4** | Optional `sff-v1` fast mode, clipboard sync, `systemd --user` setup, Nautilus/Dolphin action | Next |
-| **M5** | GitHub Actions CI, Flatpak, static `sff` CLI (`x86_64` + `aarch64`), Fedora RPM & AppImage | Planned |
+| **M4** | Optional `sff-v1` fast mode, text/clipboard sync, `systemd --user` setup, Nautilus/Dolphin action | Complete |
+| **M5** | GitHub Actions CI, Flatpak, static `sff` CLI (`x86_64` + `aarch64`), Fedora RPM & AppImage | Next |
 
 ---
 

@@ -6,6 +6,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use sff_core::device_cert::DeviceIdentity;
+use sff_core::fast_mode::{DEFAULT_FAST_PORT, send_text_fast};
 use sff_core::history::{HistoryEntry, HistoryStore, TransferDirection};
 use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, config_dir, data_dir};
 use sff_core::integrity::ConflictPolicy;
@@ -40,6 +41,9 @@ enum UiEvent {
     },
     SendFinished {
         result: Result<(usize, u64, f64, String, Vec<PathBuf>, Option<String>), String>,
+    },
+    ClipboardFinished {
+        result: Result<String, String>,
     },
     ServerState {
         running: bool,
@@ -600,7 +604,10 @@ fn build_ui(app: &adw::Application) {
     choose_btn.add_css_class("sff-soft-btn");
     let clear_files_btn = gtk4::Button::with_label("Clear");
     clear_files_btn.add_css_class("sff-soft-btn");
+    let clip_btn = gtk4::Button::with_label("Send Clipboard");
+    clip_btn.add_css_class("sff-soft-btn");
     pick_row.append(&choose_btn);
+    pick_row.append(&clip_btn);
     pick_row.append(&clear_files_btn);
     drop_zone.append(&drop_label);
     drop_zone.append(&pick_row);
@@ -892,6 +899,67 @@ fn build_ui(app: &adw::Application) {
             let mut guard = st.borrow_mut();
             guard.selected_files.clear();
             rebuild_selected_files(&fl, &[]);
+        });
+    }
+
+    {
+        let st = state.clone();
+        let ov = toast_overlay.clone();
+        let te = target_entry.clone();
+        clip_btn.connect_clicked(move |_| {
+            let target = te.text().to_string();
+            if target.trim().is_empty() {
+                show_toast(&ov, "Enter or select a target peer first");
+                return;
+            }
+            let (rt, id_opt, peers, tx) = {
+                let g = st.borrow();
+                (g.rt.clone(), g.identity.clone(), g.peers.clone(), g.ui_tx.clone())
+            };
+            let mut store_tmp = PeerStore::default();
+            store_tmp.peers = peers;
+            let (ip, label) = if let Some(p) = store_tmp.resolve(&target) {
+                (p.ip.clone(), p.alias.clone())
+            } else {
+                match parse_peer_addr(&target, DEFAULT_FAST_PORT) {
+                    Ok((ip, _)) => (ip.clone(), ip),
+                    Err(e) => {
+                        show_toast(&ov, &format!("Invalid target: {e}"));
+                        return;
+                    }
+                }
+            };
+            let addr = if ip.contains(':') && !ip.starts_with('[') {
+                format!("[{ip}]:{DEFAULT_FAST_PORT}")
+            } else {
+                format!("{ip}:{DEFAULT_FAST_PORT}")
+            };
+            let alias = id_opt
+                .map(|id| id.alias.clone())
+                .unwrap_or_else(|| "SFF".to_string());
+            let Some(display) = gdk::Display::default() else {
+                show_toast(&ov, "Clipboard unavailable");
+                return;
+            };
+            let ov2 = ov.clone();
+            display
+                .clipboard()
+                .read_text_async(gio::Cancellable::NONE, move |res| match res {
+                    Ok(Some(text)) if !text.is_empty() => {
+                        let body = text.to_string();
+                        let len = body.len();
+                        let tx2 = tx.clone();
+                        let label2 = label.clone();
+                        rt.spawn(async move {
+                            let r = send_text_fast(&addr, &alias, &body)
+                                .await
+                                .map(|()| format!("Sent {len} bytes of clipboard text to {label2}"))
+                                .map_err(|e| e.to_string());
+                            let _ = tx2.send(UiEvent::ClipboardFinished { result: r });
+                        });
+                    }
+                    _ => show_toast(&ov2, "Clipboard has no text to send"),
+                });
         });
     }
 
@@ -1311,6 +1379,10 @@ fn build_ui(app: &adw::Application) {
                         }
                     }
                 }
+                UiEvent::ClipboardFinished { result } => match result {
+                    Ok(msg) => show_toast(&ov_pump, &msg),
+                    Err(err) => show_toast(&ov_pump, &format!("Clipboard send failed: {err}")),
+                },
                 UiEvent::ServerState {
                     running,
                     port,

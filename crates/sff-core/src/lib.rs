@@ -7,6 +7,7 @@
 pub use localsend;
 
 pub mod device_cert;
+pub mod fast_mode;
 pub mod history;
 pub mod identity;
 pub mod integrity;
