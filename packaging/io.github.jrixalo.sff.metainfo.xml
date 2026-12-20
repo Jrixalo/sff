@@ -43,9 +43,34 @@
     <binary>sff-gui</binary>
   </provides>
   <releases>
+    <release version="0.6.0" date="2026-12-20">
+      <description>
+        <p>Milestone 5: GitHub Actions CI and release workflows, Flatpak manifest (GNOME 50), Fedora RPM spec, AppImage build script, AppStream metadata, and clippy fixes.</p>
+      </description>
+    </release>
+    <release version="0.5.0" date="2026-12-20">
+      <description>
+        <p>Milestone 4: Optional sff-v1 fast mode with 4-stream parallel transfers, batched recursive directory transfers, instant text/clipboard sync, and sff install-desktop (Nautilus/Dolphin/systemd user service).</p>
+      </description>
+    </release>
+    <release version="0.4.0" date="2026-12-20">
+      <description>
+        <p>Milestone 3: Live GTK4/libadwaita GUI across Send, Receive, History, and Network tabs with persistent transfer history, toasts, and desktop notifications.</p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-12-20">
+      <description>
+        <p>Milestone 2: Resumable .sff.part offset transfers, full ConflictPolicy, trusted mTLS auto-accept with per-device save folders, and decimal MB/s + ETA telemetry.</p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-12-20">
+      <description>
+        <p>Milestone 1: End-to-end Protocol v2.2 engine with RSA-2048 self-signed TLS pinning, dual-stack IPv4/IPv6 multicast, persistent peer store, browser reverse-transfer sharing, and warm frosted-glass visual identity.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-20">
       <description>
-        <p>Initial release covering Milestones 1–5: Protocol v2.2 engine, resumable transfers, live GTK4/libadwaita UI, sff-v1 fast mode, and cross-distro packaging.</p>
+        <p>Milestone 0: Initial clean Rust workspace (sff-core, sff-cli, sff-gui) built on LocalSend's Protocol v2.2 core.</p>
       </description>
     </release>
   </releases>

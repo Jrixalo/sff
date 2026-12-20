@@ -1,5 +1,5 @@
 Name:           sff
-Version:        0.1.0
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        Somewhat Fucking Fast — native serverless LAN file transfers
 License:        Apache-2.0
@@ -60,5 +60,15 @@ install -Dm0755 packaging/nautilus-send-with-sff.sh \
 %{_datadir}/nautilus/scripts/Send with SFF
 
 %changelog
+* Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.6.0-1
+- Milestone 5: GitHub Actions CI, release workflows, Flatpak/RPM/AppImage packaging, and clippy fixes
+* Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.5.0-1
+- Milestone 4: sff-v1 fast mode, clipboard sync, Nautilus/Dolphin actions, and install-desktop
+* Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.4.0-1
+- Milestone 3: Live GTK4/libadwaita GUI and persistent HistoryStore
+* Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.3.0-1
+- Milestone 2: Resumable .sff.part engine, ConflictPolicy, trusted auto-accept, and telemetry
+* Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.2.0-1
+- Milestone 1: Protocol v2.2 engine, TLS pinning, peer store, CLI, and warm frosted-glass visuals
 * Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.1.0-1
-- Initial RPM package covering Milestones 1-5
+- Milestone 0: Initial clean SFF Rust workspace (sff-core, sff-cli, sff-gui)

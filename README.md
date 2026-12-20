@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <code>io.github.jrixalo.sff</code> &nbsp;·&nbsp; <a href="#sff-cli-reference">CLI Reference</a> &nbsp;·&nbsp; <a href="#build--run">Build &amp; Run</a> &nbsp;·&nbsp; <a href="design%20specs.md">Design Specs</a> &nbsp;·&nbsp; <a href="NOTICE">Attribution</a>
+  <code>io.github.jrixalo.sff</code> &nbsp;·&nbsp; <a href="#sff-cli-reference">CLI Reference</a> &nbsp;·&nbsp; <a href="#build--run">Build &amp; Run</a> &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp; <a href="design%20specs.md">Design Specs</a> &nbsp;·&nbsp; <a href="NOTICE">Attribution</a>
 </p>
 
 ---

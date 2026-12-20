@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to **Somewhat Fucking Fast (SFF)** are documented here. Versions map one-to-one to the project milestones in git history.
+
+## [0.6.0] — 2026-12-20 *(Milestone 5 — CI & Packaging)*
+- Added GitHub Actions CI (`.github/workflows/ci.yml`) running `clippy --no-deps -D warnings`, tests, and release builds on Ubuntu 24.04.
+- Added GitHub Actions release pipeline (`.github/workflows/release.yml`) for static musl `sff` CLI (`x86_64`, `aarch64`), Fedora RPM, AppImage, Flatpak bundle (GNOME 50), and `SHA256SUMS.txt`.
+- Added `packaging/io.github.jrixalo.sff.yml`, `packaging/sff.spec`, `packaging/build-appimage.sh`, and `packaging/io.github.jrixalo.sff.metainfo.xml`.
+- Resolved all clippy warnings in `sff-core` and `sff-gui`, including missing `.await` on integration-test temp-directory cleanup.
+
+## [0.5.0] — 2026-12-20 *(Milestone 4 — `sff-v1` Fast Mode & OS Polish)*
+- Added optional `sff-v1` engine (`crates/sff-core/src/fast_mode.rs`): 4-stream parallel chunk transfers with `BLAKE3` verification, recursive batched directory transfers with path-traversal protection, and instant UTF-8 text delivery.
+- Added `sff text`, `sff install-desktop` (`.desktop`, SVG icon, `systemd --user` unit, Nautilus script, Dolphin KIO menu), `--fast-port`, and `--streams`.
+- Added Wayland-safe **Send Clipboard** button to `sff-gui`.
+- Added `crates/sff-core/tests/m4_fast_mode.rs` (3/3 passing; total `22/22`).
+
+## [0.4.0] — 2026-12-20 *(Milestone 3 — Live GTK4 / libadwaita GUI)*
+- Wired all four `sff-gui` tabs (**Send**, **Receive**, **History**, **Network**) with drag-and-drop, file chooser, multicast discovery, live `MB/s` + ETA progress, listener controls, interface pinning, and copyable firewall fixes.
+- Added persistent searchable transfer history (`crates/sff-core/src/history.rs`).
+- Added in-app toasts and `gio::Notification` desktop alerts.
+
+## [0.3.0] — 2026-12-20 *(Milestone 2 — Safe & Resumable Engine)*
+- Applied the warm frosted-glass espresso/cream/Venetian-red theme to `sff-gui`.
+- Added `.sff.part` offset-based resume (`resume.json` + TCP resume sidecar on port `53318`).
+- Wired full `ConflictPolicy` (`SkipIdentical` at `prepare-upload`, `AutoRename`, `Overwrite`).
+- Added mTLS-verified trusted peers with optional `auto_accept` and per-device `save_dir`, plus decimal `MB/s` and ETA telemetry.
+
+## [0.2.0] — 2026-12-20 *(Milestone 1 — Protocol v2.2 End-to-End)*
+- Added persistent self-signed RSA-2048 X.509 identity (`~/.config/sff/identity`) with uppercase SHA-256 fingerprint pinning.
+- Added persistent peer store (`~/.local/share/sff/peers.json`) with IPv4/IPv6/scoped-IPv6 parsing and manual pinning.
+- Wired dual-stack UDP multicast discovery (`224.0.0.167` / `ff12::fd3a:e420`), interface pinning, HTTPS-to-HTTP fallback, and browser reverse-transfer download URLs into `sff serve`, `sff share`, and `sff send`.
+- Added warm frosted-glass SVG visual assets (`assets/`) and `design specs.md`.
+
+## [0.1.0] — 2026-12-20 *(Milestone 0 — Workspace Scaffold)*
+- Created clean SFF Rust workspace (`sff-core`, `sff-cli`, `sff-gui`) on top of LocalSend's Apache-2.0 `packages/core`.
+- Added initial network/firewall diagnostics (`sff diag`), streaming `BLAKE3` hashing (`sff hash`), desktop files, and build tuning.
