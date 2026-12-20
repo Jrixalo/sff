@@ -14,6 +14,12 @@ pub struct PeerRecord {
     pub protocol: ProtocolType,
     pub device_model: Option<String>,
     pub pinned: bool,
+    #[serde(default)]
+    pub trusted: bool,
+    #[serde(default)]
+    pub auto_accept: bool,
+    #[serde(default)]
+    pub save_dir: Option<PathBuf>,
     pub last_seen_unix: u64,
 }
 
@@ -53,7 +59,6 @@ pub fn parse_peer_addr(input: &str, default_port: u16) -> Result<(String, u16)> 
         return Ok((host.to_string(), port));
     }
 
-    // Multiple colons => bare IPv6 address without brackets.
     if trimmed.matches(':').count() > 1 {
         return Ok((trimmed.to_string(), default_port));
     }
@@ -97,14 +102,18 @@ impl PeerStore {
         Ok(())
     }
 
-    /// Insert or refresh a peer, preserving `pinned` if it already exists.
+    /// Insert or refresh a peer, preserving `pinned`, `trusted`, `auto_accept`, and `save_dir`.
     pub fn upsert(&mut self, mut record: PeerRecord) {
         if let Some(existing) = self.peers.iter_mut().find(|p| match (&p.fingerprint, &record.fingerprint) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => p.ip == record.ip && p.port == record.port,
         }) {
-            let was_pinned = existing.pinned;
-            record.pinned = record.pinned || was_pinned;
+            record.pinned = record.pinned || existing.pinned;
+            record.trusted = record.trusted || existing.trusted;
+            record.auto_accept = record.auto_accept || existing.auto_accept;
+            if record.save_dir.is_none() {
+                record.save_dir = existing.save_dir.clone();
+            }
             if record.fingerprint.is_none() {
                 record.fingerprint = existing.fingerprint.clone();
             }
@@ -115,12 +124,23 @@ impl PeerStore {
         } else {
             self.peers.push(record);
         }
-        self.peers
-            .sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.last_seen_unix.cmp(&a.last_seen_unix)));
+        self.peers.sort_by(|a, b| {
+            b.trusted
+                .cmp(&a.trusted)
+                .then(b.pinned.cmp(&a.pinned))
+                .then(b.last_seen_unix.cmp(&a.last_seen_unix))
+        });
     }
 
     /// Pin an existing peer by target match, or create a new pinned manual IP entry.
-    pub fn pin(&mut self, target: &str, default_port: u16, alias: Option<String>, protocol: ProtocolType, fingerprint: Option<String>) -> Result<PeerRecord> {
+    pub fn pin(
+        &mut self,
+        target: &str,
+        default_port: u16,
+        alias: Option<String>,
+        protocol: ProtocolType,
+        fingerprint: Option<String>,
+    ) -> Result<PeerRecord> {
         if let Some(existing) = self.find_mut(target) {
             existing.pinned = true;
             if let Some(alias) = alias {
@@ -142,6 +162,9 @@ impl PeerStore {
             protocol,
             device_model: None,
             pinned: true,
+            trusted: false,
+            auto_accept: false,
+            save_dir: None,
             last_seen_unix: now_unix(),
         };
         self.upsert(rec.clone());
@@ -157,18 +180,96 @@ impl PeerStore {
         }
     }
 
+    /// Mark an existing peer as trusted (pairing it via verified SHA-256 fingerprint),
+    /// optionally enabling auto-accept and assigning a dedicated save folder.
+    pub fn set_trust(
+        &mut self,
+        target: &str,
+        auto_accept: bool,
+        save_dir: Option<PathBuf>,
+    ) -> Result<PeerRecord> {
+        let Some(existing) = self.find_mut(target) else {
+            anyhow::bail!("peer '{target}' not found — discover or pin it first");
+        };
+        if existing.fingerprint.is_none() {
+            anyhow::bail!(
+                "peer '{}' has no SHA-256 fingerprint; refusing to trust an unverified peer",
+                existing.alias
+            );
+        }
+        existing.trusted = true;
+        existing.auto_accept = auto_accept;
+        if let Some(dir) = save_dir {
+            existing.save_dir = Some(dir);
+        }
+        existing.last_seen_unix = now_unix();
+        Ok(existing.clone())
+    }
+
+    pub fn untrust(&mut self, target: &str) -> bool {
+        if let Some(existing) = self.find_mut(target) {
+            existing.trusted = false;
+            existing.auto_accept = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return whether an incoming transfer from `verified_fingerprint` should auto-accept.
+    /// Never matches when `verified_fingerprint` is `None` (anonymous/unverified sender).
+    pub fn should_auto_accept(
+        &self,
+        verified_fingerprint: Option<&str>,
+        global_auto_accept: bool,
+    ) -> bool {
+        if global_auto_accept {
+            return true;
+        }
+        let Some(fp) = verified_fingerprint else {
+            return false;
+        };
+        self.peers.iter().any(|p| {
+            p.trusted
+                && p.auto_accept
+                && p.fingerprint
+                    .as_deref()
+                    .is_some_and(|known| known.eq_ignore_ascii_case(fp))
+        })
+    }
+
+    /// Resolve the destination directory for a verified sender (per-device override or default).
+    pub fn save_dir_for(&self, verified_fingerprint: Option<&str>, default_dir: &Path) -> PathBuf {
+        if let Some(fp) = verified_fingerprint
+            && let Some(peer) = self.peers.iter().find(|p| {
+                p.trusted
+                    && p.save_dir.is_some()
+                    && p.fingerprint
+                        .as_deref()
+                        .is_some_and(|known| known.eq_ignore_ascii_case(fp))
+            })
+            && let Some(dir) = &peer.save_dir
+        {
+            return dir.clone();
+        }
+        default_dir.to_path_buf()
+    }
+
     /// Resolve a peer by exact alias (case-insensitive), fingerprint prefix, or IP match.
     pub fn resolve(&self, target: &str) -> Option<&PeerRecord> {
         let q = target.trim();
         let q_lower = q.to_lowercase();
-        self.peers.iter().find(|p| p.alias.to_lowercase() == q_lower).or_else(|| {
-            self.peers.iter().find(|p| {
-                p.ip == q
-                    || p.fingerprint
-                        .as_deref()
-                        .is_some_and(|fp| fp.len() >= 8 && fp.to_lowercase().starts_with(&q_lower))
+        self.peers
+            .iter()
+            .find(|p| p.alias.to_lowercase() == q_lower)
+            .or_else(|| {
+                self.peers.iter().find(|p| {
+                    p.ip == q
+                        || p.fingerprint.as_deref().is_some_and(|fp| {
+                            fp.len() >= 8 && fp.to_lowercase().starts_with(&q_lower)
+                        })
+                })
             })
-        })
     }
 
     fn find_mut(&mut self, target: &str) -> Option<&mut PeerRecord> {
@@ -195,10 +296,22 @@ mod tests {
 
     #[test]
     fn parses_ipv4_ipv6_and_scoped_addrs() {
-        assert_eq!(parse_peer_addr("192.168.0.41", 53317).unwrap(), ("192.168.0.41".into(), 53317));
-        assert_eq!(parse_peer_addr("192.168.0.41:54000", 53317).unwrap(), ("192.168.0.41".into(), 54000));
-        assert_eq!(parse_peer_addr("[::1]:54001", 53317).unwrap(), ("::1".into(), 54001));
-        assert_eq!(parse_peer_addr("::1", 53317).unwrap(), ("::1".into(), 53317));
+        assert_eq!(
+            parse_peer_addr("192.168.0.41", 53317).unwrap(),
+            ("192.168.0.41".into(), 53317)
+        );
+        assert_eq!(
+            parse_peer_addr("192.168.0.41:54000", 53317).unwrap(),
+            ("192.168.0.41".into(), 54000)
+        );
+        assert_eq!(
+            parse_peer_addr("[::1]:54001", 53317).unwrap(),
+            ("::1".into(), 54001)
+        );
+        assert_eq!(
+            parse_peer_addr("::1", 53317).unwrap(),
+            ("::1".into(), 53317)
+        );
         assert_eq!(
             parse_peer_addr("[fe80::1%wlp194s0]:53317", 53317).unwrap(),
             ("fe80::1%wlp194s0".into(), 53317)
@@ -206,18 +319,35 @@ mod tests {
     }
 
     #[test]
-    fn persists_pins_and_resolves() {
+    fn persists_pins_trust_auto_accept_and_save_dir() {
         let dir = std::env::temp_dir().join(format!("sff-peers-{}", uuid::Uuid::new_v4()));
         let mut store = PeerStore::load(&dir).unwrap();
         let rec = store
-            .pin("192.168.0.50:53317", 53317, Some("Phone".into()), ProtocolType::Https, Some("aabbccdd1122".into()))
+            .pin(
+                "192.168.0.50:53317",
+                53317,
+                Some("Phone".into()),
+                ProtocolType::Https,
+                Some("aabbccdd1122".into()),
+            )
             .unwrap();
         assert!(rec.pinned);
+
+        let phone_dir = dir.join("from-phone");
+        store
+            .set_trust("phone", true, Some(phone_dir.clone()))
+            .unwrap();
         store.save().unwrap();
 
         let reloaded = PeerStore::load(&dir).unwrap();
         assert_eq!(reloaded.resolve("phone").unwrap().ip, "192.168.0.50");
-        assert_eq!(reloaded.resolve("aabbccdd").unwrap().alias, "Phone");
+        assert!(reloaded.should_auto_accept(Some("AABBCCDD1122"), false));
+        assert!(!reloaded.should_auto_accept(Some("FFFFFFFF"), false));
+        assert!(!reloaded.should_auto_accept(None, false));
+        assert_eq!(
+            reloaded.save_dir_for(Some("AABBCCDD1122"), Path::new("/tmp/default")),
+            phone_dir
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

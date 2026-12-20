@@ -1,0 +1,187 @@
+/* Warm frosted-glass theme for SFF (Somewhat Fucking Fast)
+ * Mirrors assets/ and `design specs.md` without compositor-specific blur hacks.
+ */
+
+@define-color window_bg_color #161311;
+@define-color window_fg_color #F4ECDE;
+@define-color view_bg_color #161311;
+@define-color view_fg_color #F4ECDE;
+@define-color headerbar_bg_color #1B1714;
+@define-color headerbar_fg_color #F4ECDE;
+@define-color headerbar_border_color rgba(245, 235, 220, 0.08);
+@define-color card_bg_color rgba(247, 239, 226, 0.055);
+@define-color card_fg_color #F4ECDE;
+@define-color popover_bg_color #211C19;
+@define-color popover_fg_color #F4ECDE;
+@define-color dialog_bg_color #211C19;
+@define-color dialog_fg_color #F4ECDE;
+@define-color accent_bg_color #A8443F;
+@define-color accent_fg_color #FAF3E8;
+@define-color accent_color #D4726A;
+
+window,
+window.background {
+  background-color: #161311;
+  background-image:
+    radial-gradient(ellipse 68% 58% at 14% 8%, rgba(242, 229, 207, 0.10), transparent 72%),
+    radial-gradient(ellipse 62% 56% at 86% 84%, rgba(184, 80, 73, 0.16), transparent 72%);
+  color: #F4ECDE;
+}
+
+headerbar {
+  background-color: rgba(27, 23, 20, 0.78);
+  background-image: linear-gradient(to bottom, rgba(247, 239, 226, 0.045), rgba(247, 239, 226, 0.0));
+  border-bottom: 1px solid rgba(245, 235, 220, 0.08);
+  box-shadow: none;
+  min-height: 52px;
+}
+
+/* ViewSwitcher pills */
+viewswitcher button {
+  border-radius: 999px;
+  padding: 5px 14px;
+  margin: 4px 2px;
+  color: #B5A794;
+  background-color: transparent;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+viewswitcher button:hover {
+  background-color: rgba(247, 239, 226, 0.06);
+  color: #F4ECDE;
+}
+
+viewswitcher button:checked {
+  background-color: rgba(247, 239, 226, 0.09);
+  border-color: rgba(245, 235, 220, 0.16);
+  color: #FAF3E8;
+  box-shadow: inset 0 -2px 0 0 #C45C54;
+}
+
+/* Frosted ceramic cards */
+.sff-glass-card {
+  background-color: rgba(247, 239, 226, 0.055);
+  background-image: linear-gradient(145deg, rgba(247, 239, 226, 0.075), rgba(184, 80, 73, 0.035));
+  border: 1px solid rgba(245, 235, 220, 0.14);
+  border-radius: 20px;
+  padding: 28px;
+}
+
+.sff-wordmark {
+  font-size: 38px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: #FBF4E9;
+}
+
+.sff-tagline {
+  font-family: Georgia, "Iowan Old Style", "Noto Serif", serif;
+  font-style: italic;
+  font-size: 16px;
+  color: #D5C8B5;
+}
+
+.sff-editorial {
+  font-family: Georgia, "Iowan Old Style", "Noto Serif", serif;
+  font-style: italic;
+  font-size: 14px;
+  color: #B5A794;
+}
+
+.sff-accent-rule {
+  background-color: #BD564F;
+  min-width: 28px;
+  min-height: 2px;
+  border-radius: 2px;
+}
+
+.sff-muted {
+  color: #9E9283;
+  font-size: 13px;
+}
+
+.sff-mono {
+  font-family: monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: #DDD0BC;
+}
+
+/* Capsule status pills matching assets/badge-*.svg */
+.sff-pill {
+  background-color: #211C19;
+  border: 1px solid #473D35;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-family: monospace;
+  font-size: 11px;
+  color: #F3EBDD;
+}
+
+.sff-pill-red {
+  background-color: rgba(168, 68, 63, 0.22);
+  border: 1px solid rgba(196, 92, 84, 0.55);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-family: monospace;
+  font-size: 11px;
+  color: #F5DAD6;
+}
+
+.sff-dot {
+  background-color: #C45C54;
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 999px;
+}
+
+/* Preferences groups & boxed lists */
+preferencesgroup > box > label.heading,
+preferencesgroup label.title {
+  color: #F4ECDE;
+}
+
+preferencesgroup description {
+  font-family: Georgia, "Iowan Old Style", "Noto Serif", serif;
+  font-style: italic;
+  color: #9E9283;
+}
+
+list.boxed-list {
+  background-color: rgba(247, 239, 226, 0.045);
+  border: 1px solid rgba(245, 235, 220, 0.13);
+  border-radius: 16px;
+}
+
+list.boxed-list > row {
+  border-bottom: 1px solid rgba(245, 235, 220, 0.06);
+}
+
+list.boxed-list > row:last-child {
+  border-bottom: none;
+}
+
+list.boxed-list > row:hover {
+  background-color: rgba(247, 239, 226, 0.035);
+}
+
+row .subtitle {
+  color: #B5A794;
+  font-variant-numeric: tabular-nums;
+}
+
+button.suggested-action {
+  background-color: #A8443F;
+  background-image: linear-gradient(to bottom, #BA534C, #973B36);
+  border: 1px solid rgba(245, 235, 220, 0.18);
+  border-radius: 999px;
+  color: #FAF3E8;
+  font-weight: 600;
+  padding: 8px 20px;
+}
+
+button.suggested-action:hover {
+  background-color: #BC5850;
+  background-image: linear-gradient(to bottom, #C86058, #A8443F);
+}

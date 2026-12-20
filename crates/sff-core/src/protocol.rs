@@ -1,5 +1,8 @@
 use crate::device_cert::DeviceIdentity;
-use crate::integrity::{ConflictPolicy, finalize_part, hash_file_blake3, next_available_path, part_path_for};
+use crate::integrity::{
+    ConflictPolicy, DestinationDecision, finalize_part, hash_file_blake3, part_path_for,
+    resolve_destination,
+};
 use crate::net_diag::is_virtual_interface_name;
 use crate::peers::{PeerRecord, PeerStore, now_unix};
 use crate::stats::TransferStats;
@@ -208,6 +211,9 @@ pub async fn probe_peer(
                     protocol: proto,
                     device_model: res.body.device_model,
                     pinned: false,
+                    trusted: false,
+                    auto_accept: false,
+                    save_dir: None,
                     last_seen_unix: now_unix(),
                 });
             }
@@ -309,6 +315,9 @@ pub async fn discover_peers_v2(
                             protocol: message.protocol,
                             device_model: message.device_model,
                             pinned: false,
+                            trusted: false,
+                            auto_accept: false,
+                            save_dir: None,
                             last_seen_unix: now_unix(),
                         },
                     };
@@ -344,6 +353,7 @@ pub struct SendOptions {
     pub expected_fingerprint: Option<String>,
     pub pin: Option<String>,
     pub local_port: u16,
+    pub interface: Option<String>,
 }
 
 /// Send one or more files over LocalSend Protocol v2.2 with TLS fingerprint pinning
@@ -462,7 +472,10 @@ pub async fn send_files_v2(
     }
 
     let prep_resp = prep.response.unwrap();
-    let stats = Arc::new(StdMutex::new(TransferStats::new(total_bytes, None)));
+    let stats = Arc::new(StdMutex::new(TransferStats::new(
+        total_bytes,
+        opts.interface.clone(),
+    )));
     let on_progress = Arc::new(on_progress);
     let mut completed_bytes = 0u64;
     let mut files_sent = 0usize;
@@ -675,8 +688,10 @@ pub async fn start_receive_server(
     let save_dir = opts.save_dir.clone();
     let auto_accept = opts.auto_accept;
     let conflict_policy = opts.conflict_policy;
+    let iface_label = opts.pin_interface.clone();
 
     let event_task = tokio::spawn(async move {
+        let mut planned_dests: HashMap<(String, String), PathBuf> = HashMap::new();
         while let Some(evt) = event_rx.recv().await {
             match evt {
                 ServerEventV2::Register { ip, info } => {
@@ -695,6 +710,9 @@ pub async fn start_receive_server(
                             protocol: info.protocol,
                             device_model: info.device_model,
                             pinned: false,
+                            trusted: false,
+                            auto_accept: false,
+                            save_dir: None,
                             last_seen_unix: now_unix(),
                         });
                         let _ = guard.save();
@@ -704,43 +722,80 @@ pub async fn start_receive_server(
                     session_id,
                     ip,
                     info,
+                    sender_fingerprint,
                     files,
                     decision_tx,
                     ..
                 } => {
-                    if auto_accept {
-                        tracing::info!(
-                            "Auto-accepting session {session_id} from {} ({ip}) — {} file(s)",
-                            info.alias,
-                            files.len()
-                        );
-                        let ids: HashSet<String> = files.keys().cloned().collect();
-                        let _ = decision_tx.send(PrepareUploadDecisionV2::Accept(ids));
+                    let (allowed, dest_dir) = if let Some(store) = &peer_store {
+                        let guard = store.lock().await;
+                        let allowed = guard
+                            .should_auto_accept(sender_fingerprint.as_deref(), auto_accept);
+                        let dir = guard.save_dir_for(sender_fingerprint.as_deref(), &save_dir);
+                        (allowed, dir)
                     } else {
+                        (auto_accept, save_dir.clone())
+                    };
+
+                    if !allowed {
                         tracing::info!(
-                            "Declining session {session_id} from {} ({ip}) (pass --yes to auto-accept)",
+                            "Declining session {session_id} from {} ({ip}) — not trusted/auto-accept (pass --yes or trust peer)",
                             info.alias
                         );
                         let _ = decision_tx.send(PrepareUploadDecisionV2::Decline);
+                        continue;
                     }
+
+                    let _ = tokio::fs::create_dir_all(&dest_dir).await;
+                    let mut accepted_ids = HashSet::new();
+                    let mut skipped = 0usize;
+                    for (file_id, file) in &files {
+                        let safe_name = sanitize(&file.file_name, Rules::Windows);
+                        let candidate = dest_dir.join(&safe_name);
+                        match resolve_destination(
+                            &candidate,
+                            file.sha256.as_deref(),
+                            Some(file.size),
+                            conflict_policy,
+                        )
+                        .await
+                        {
+                            Ok(DestinationDecision::SkipIdentical { existing, .. }) => {
+                                skipped += 1;
+                                tracing::info!("Skipping identical file: {}", existing.display());
+                            }
+                            Ok(DestinationDecision::WriteTo(final_dest)) => {
+                                planned_dests.insert((session_id.clone(), file_id.clone()), final_dest);
+                                accepted_ids.insert(file_id.clone());
+                            }
+                            Err(err) => {
+                                tracing::warn!("Failed to resolve destination for {safe_name}: {err}");
+                            }
+                        }
+                    }
+
+                    tracing::info!(
+                        "Accepting session {session_id} from {} ({ip}) -> {} (accept={}, skip_identical={skipped})",
+                        info.alias,
+                        dest_dir.display(),
+                        accepted_ids.len()
+                    );
+                    let _ = decision_tx.send(PrepareUploadDecisionV2::Accept(accepted_ids));
                 }
                 ServerEventV2::FileUpload {
                     session_id,
+                    file_id,
                     file,
                     target_tx,
                     ..
                 } => {
                     let safe_name = sanitize(&file.file_name, Rules::Windows);
-                    let raw_dest = save_dir.join(&safe_name);
-                    let final_dest = match conflict_policy {
-                        ConflictPolicy::Overwrite => raw_dest,
-                        ConflictPolicy::AutoRename | ConflictPolicy::SkipIdentical => {
-                            next_available_path(&raw_dest)
-                        }
-                    };
+                    let final_dest = planned_dests
+                        .remove(&(session_id.clone(), file_id))
+                        .unwrap_or_else(|| save_dir.join(&safe_name));
                     let part_path = part_path_for(&final_dest);
                     let (result_tx, result_rx) = oneshot::channel();
-                    let (prog_tx, _prog_rx) = mpsc::channel(16);
+                    let (prog_tx, mut prog_rx) = mpsc::channel(16);
 
                     if target_tx
                         .send(FileUploadTarget::Path {
@@ -759,9 +814,22 @@ pub async fn start_receive_server(
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or(safe_name);
                     let expected_size = file.size;
+                    let iface_name = iface_label.clone();
                     tokio::spawn(async move {
+                        let stats = Arc::new(StdMutex::new(TransferStats::new(
+                            expected_size,
+                            iface_name,
+                        )));
+                        let stats_prog = stats.clone();
+                        let prog_task = tokio::spawn(async move {
+                            while let Some(written) = prog_rx.recv().await {
+                                stats_prog.lock().unwrap().record(written);
+                            }
+                        });
+
                         match result_rx.await {
                             Ok(Ok(())) => {
+                                let _ = prog_task.await;
                                 if let Err(err) = finalize_part(&part_path, &final_dest).await {
                                     tracing::error!(
                                         "Failed to finalize {}: {err}",
@@ -769,13 +837,15 @@ pub async fn start_receive_server(
                                     );
                                     return;
                                 }
+                                let snap = stats.lock().unwrap().snapshot();
                                 let blake3_hex = hash_file_blake3(&final_dest)
                                     .await
                                     .map(|d| d.blake3_hex)
                                     .unwrap_or_default();
                                 tracing::info!(
-                                    "Saved {} ({expected_size} bytes, blake3={})",
+                                    "Saved {} ({}, blake3={})",
                                     final_dest.display(),
+                                    snap.summary_line(),
                                     &blake3_hex[..blake3_hex.len().min(12)]
                                 );
                                 if let Some(tx) = tx_out {
@@ -791,10 +861,12 @@ pub async fn start_receive_server(
                                 }
                             }
                             Ok(Err(err)) => {
+                                prog_task.abort();
                                 tracing::warn!("Upload failed ({file_name}): {err}");
                                 let _ = tokio::fs::remove_file(&part_path).await;
                             }
                             Err(_) => {
+                                prog_task.abort();
                                 let _ = tokio::fs::remove_file(&part_path).await;
                             }
                         }

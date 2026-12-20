@@ -1,18 +1,28 @@
+use localsend::crypto::hash::sha256_file_content;
+use localsend::model::transfer::FileContent;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
 
 const HASH_BUF_SIZE: usize = 256 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ConflictPolicy {
-    /// Skip writing when destination exists with the exact same BLAKE3 digest.
+    /// Skip writing when destination exists with the exact same SHA-256 digest (and size).
     SkipIdentical,
     /// Save alongside the existing file as `name (1).ext`, `name (2).ext`, etc.
+    #[default]
     AutoRename,
-    /// Atomically replace the destination file.
+    /// Atomically replace the destination file once checksum verification succeeds.
     Overwrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestinationDecision {
+    WriteTo(PathBuf),
+    SkipIdentical { existing: PathBuf, sha256_hex: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +51,48 @@ pub async fn hash_file_blake3(path: &Path) -> io::Result<FileDigest> {
         blake3_hex: hasher.finalize().to_hex().to_string(),
         bytes: total,
     })
+}
+
+/// Compute a streaming SHA-256 digest (lowercase hex) compatible with Protocol v2.2.
+pub async fn hash_file_sha256(path: &Path) -> io::Result<String> {
+    let cancel = CancellationToken::new();
+    sha256_file_content(FileContent::Path(path.to_path_buf()), &cancel, |_| {})
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// Resolve the destination path according to `ConflictPolicy` without stalling on prompts.
+pub async fn resolve_destination(
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+    policy: ConflictPolicy,
+) -> io::Result<DestinationDecision> {
+    if !dest.exists() {
+        return Ok(DestinationDecision::WriteTo(dest.to_path_buf()));
+    }
+
+    match policy {
+        ConflictPolicy::Overwrite => Ok(DestinationDecision::WriteTo(dest.to_path_buf())),
+        ConflictPolicy::AutoRename => Ok(DestinationDecision::WriteTo(next_available_path(dest))),
+        ConflictPolicy::SkipIdentical => {
+            let meta = tokio::fs::metadata(dest).await?;
+            let size_matches = expected_size.is_none_or(|s| meta.len() == s);
+            if size_matches
+                && let Some(expected) = expected_sha256
+            {
+                let actual = hash_file_sha256(dest).await?;
+                if actual.eq_ignore_ascii_case(expected) {
+                    return Ok(DestinationDecision::SkipIdentical {
+                        existing: dest.to_path_buf(),
+                        sha256_hex: actual,
+                    });
+                }
+            }
+            // Different contents (or no hash provided): non-blocking rename instead of stalling.
+            Ok(DestinationDecision::WriteTo(next_available_path(dest)))
+        }
+    }
 }
 
 /// Return the temporary `.part` path for an in-flight destination file.
@@ -96,7 +148,7 @@ mod tests {
 
     #[test]
     fn next_available_path_handles_collisions() {
-        let dir = std::env::temp_dir().join(format!("sff-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sff-test-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -114,8 +166,7 @@ mod tests {
 
     #[tokio::test]
     async fn hash_file_matches_blake3_crate() {
-        let dir = std::env::temp_dir().join(format!("sff-hash-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("sff-hash-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sample.bin");
         let payload = b"somewhat fucking fast";
@@ -124,6 +175,50 @@ mod tests {
         let digest = hash_file_blake3(&file).await.unwrap();
         assert_eq!(digest.bytes, payload.len() as u64);
         assert_eq!(digest.blake3_hex, blake3::hash(payload).to_hex().as_str());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conflict_policy_resolves_all_three_modes() {
+        let dir = std::env::temp_dir().join(format!("sff-conflict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("doc.txt");
+        let payload = b"exact content match";
+        std::fs::write(&base, payload).unwrap();
+        let sha = hash_file_sha256(&base).await.unwrap();
+
+        // SkipIdentical with matching hash + size => skips!
+        assert!(matches!(
+            resolve_destination(&base, Some(&sha), Some(payload.len() as u64), ConflictPolicy::SkipIdentical)
+                .await
+                .unwrap(),
+            DestinationDecision::SkipIdentical { .. }
+        ));
+
+        // SkipIdentical with differing hash => non-blocking auto-rename!
+        assert_eq!(
+            resolve_destination(&base, Some("0000"), Some(payload.len() as u64), ConflictPolicy::SkipIdentical)
+                .await
+                .unwrap(),
+            DestinationDecision::WriteTo(dir.join("doc (1).txt"))
+        );
+
+        // AutoRename => sibling path
+        assert_eq!(
+            resolve_destination(&base, Some(&sha), Some(payload.len() as u64), ConflictPolicy::AutoRename)
+                .await
+                .unwrap(),
+            DestinationDecision::WriteTo(dir.join("doc (1).txt"))
+        );
+
+        // Overwrite => same path
+        assert_eq!(
+            resolve_destination(&base, Some(&sha), Some(payload.len() as u64), ConflictPolicy::Overwrite)
+                .await
+                .unwrap(),
+            DestinationDecision::WriteTo(base.clone())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

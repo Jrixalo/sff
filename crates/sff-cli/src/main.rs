@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use sff_core::device_cert::DeviceIdentity;
 use sff_core::identity::{APP_ID, DEFAULT_PORT, FULL_NAME, SHORT_NAME, config_dir, data_dir};
 use sff_core::integrity::{ConflictPolicy, hash_file_blake3};
@@ -10,10 +10,31 @@ use sff_core::protocol::{
     ReceiveServerOptions, SendOptions, discover_peers_v2, local_share_urls, send_files_v2,
     start_receive_server, start_share_server,
 };
+use sff_core::resume::{
+    DEFAULT_RESUME_PORT, ResumeStore, send_file_resumable, start_resume_server,
+};
+use sff_core::stats::{format_bytes_mb, format_eta, format_speed_mbps};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ConflictArg {
+    SkipIdentical,
+    AutoRename,
+    Overwrite,
+}
+
+impl From<ConflictArg> for ConflictPolicy {
+    fn from(value: ConflictArg) -> Self {
+        match value {
+            ConflictArg::SkipIdentical => ConflictPolicy::SkipIdentical,
+            ConflictArg::AutoRename => ConflictPolicy::AutoRename,
+            ConflictArg::Overwrite => ConflictPolicy::Overwrite,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,10 +66,15 @@ enum Commands {
         /// Path to the file to hash.
         file: PathBuf,
     },
-    /// Manage pinned/remembered peers and run UDP multicast discovery.
+    /// Manage pinned, remembered, and trusted peers, and run UDP multicast discovery.
     Peers {
         #[command(subcommand)]
         action: PeerCommands,
+    },
+    /// Inspect or clean interrupted resumable `.sff.part` transfers.
+    Resume {
+        #[command(subcommand)]
+        action: ResumeCommands,
     },
     /// Run the dual-stack Protocol v2.2 receive daemon (`systemd --user` friendly).
     Serve {
@@ -58,9 +84,12 @@ enum Commands {
         /// Optional network interface name to pin multicast discovery to (e.g. wlp194s0).
         #[arg(long)]
         interface: Option<String>,
-        /// Directory for received files (defaults to ~/Downloads).
+        /// Default directory for received files (defaults to ~/Downloads).
         #[arg(long)]
         save_dir: Option<PathBuf>,
+        /// Conflict handling policy for existing filenames.
+        #[arg(long, value_enum, default_value_t = ConflictArg::AutoRename)]
+        conflict: ConflictArg,
         /// Optional PIN required from senders.
         #[arg(long)]
         pin: Option<String>,
@@ -70,9 +99,12 @@ enum Commands {
         /// Disable UDP multicast discovery listener.
         #[arg(long)]
         no_multicast: bool,
-        /// Auto-accept incoming transfers (non-interactive daemon mode).
+        /// Auto-accept incoming transfers from all senders (not just trusted peers).
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Enable the SFF offset-based resumable transfer listener on this TCP port.
+        #[arg(long)]
+        resume_port: Option<u16>,
     },
     /// Share files over the Protocol v2.2 browser reverse-transfer (download) URL.
     Share {
@@ -88,7 +120,7 @@ enum Commands {
         /// Optional PIN required by browser clients.
         #[arg(long)]
         pin: Option<String>,
-        /// Use plain HTTP instead of HTTPS (convenient for browsers without self-signed cert warnings).
+        /// Use plain HTTP instead of HTTPS (convenient for browsers without cert warnings).
         #[arg(long)]
         http: bool,
     },
@@ -102,6 +134,9 @@ enum Commands {
         /// Fallback destination port when target omits a port.
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
+        /// Optional interface label shown in live telemetry.
+        #[arg(long)]
+        interface: Option<String>,
         /// Optional PIN required by the receiver.
         #[arg(long)]
         pin: Option<String>,
@@ -114,48 +149,65 @@ enum Commands {
         /// Disable automatic HTTP fallback if HTTPS is unreachable.
         #[arg(long)]
         no_http_fallback: bool,
+        /// Send via SFF's offset-based resumable listener on this port (e.g. 53318).
+        #[arg(long)]
+        resume_port: Option<u16>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum PeerCommands {
-    /// List remembered and pinned peers.
+    /// List remembered, pinned, and trusted peers.
     List,
     /// Pin a peer by alias, fingerprint, or manual IP[:port].
     Pin {
         target: String,
-        /// Custom display alias for this peer.
         #[arg(long)]
         alias: Option<String>,
-        /// Default port if omitted from target.
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
-        /// Expected SHA-256 TLS certificate fingerprint.
         #[arg(long)]
         fingerprint: Option<String>,
-        /// Store as plain HTTP instead of HTTPS.
         #[arg(long)]
         http: bool,
     },
     /// Remove the pin flag from a peer.
     Unpin { target: String },
+    /// Trust a verified peer (requires SHA-256 fingerprint), optionally enabling auto-accept and a per-device save folder.
+    Trust {
+        target: String,
+        /// Automatically accept incoming files from this trusted peer.
+        #[arg(long)]
+        auto_accept: bool,
+        /// Dedicated save folder for files sent by this peer.
+        #[arg(long)]
+        save_dir: Option<PathBuf>,
+    },
+    /// Revoke trust and auto-accept for a peer.
+    Untrust { target: String },
     /// Broadcast UDP multicast (224.0.0.167 / ff12::fd3a:e420) and discover LAN peers.
     Discover {
-        /// Port to bind multicast and HTTP probes against.
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
-        /// Optional network interface name to pin discovery to.
         #[arg(long)]
         interface: Option<String>,
-        /// Seconds to listen for peers.
         #[arg(long, default_value_t = 3)]
         timeout: u64,
-        /// Use plain HTTP for outbound announcement/probes.
         #[arg(long)]
         http: bool,
-        /// Disable HTTP fallback when HTTPS probe is unreachable.
         #[arg(long)]
         no_http_fallback: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ResumeCommands {
+    /// List paused/resumable `.sff.part` transfers.
+    List,
+    /// Remove stale entries (or delete all partial files with --delete-files).
+    Clean {
+        #[arg(long)]
+        delete_files: bool,
     },
 }
 
@@ -171,16 +223,6 @@ fn default_save_dir() -> PathBuf {
     dirs::download_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn format_rate(bps: f64) -> String {
-    if bps >= 1024.0 * 1024.0 {
-        format!("{:.2} MiB/s", bps / (1024.0 * 1024.0))
-    } else if bps >= 1024.0 {
-        format!("{:.1} KiB/s", bps / 1024.0)
-    } else {
-        format!("{:.0} B/s", bps)
-    }
 }
 
 #[tokio::main]
@@ -203,7 +245,7 @@ async fn main() -> Result<()> {
             }
 
             println!("{SHORT_NAME} ({FULL_NAME}) — {APP_ID}");
-            println!("Port: {}", report.port);
+            println!("Port: {} (resume default: {DEFAULT_RESUME_PORT})", report.port);
             if let Ok(cfg) = resolve_config_dir()
                 && let Ok(id) = DeviceIdentity::load_or_create(&cfg, false)
             {
@@ -265,10 +307,10 @@ async fn main() -> Result<()> {
         Commands::Hash { file } => {
             let digest = hash_file_blake3(&file).await?;
             println!(
-                "{}  {} ({} bytes)",
+                "{}  {} ({})",
                 digest.blake3_hex,
                 file.display(),
-                digest.bytes
+                format_bytes_mb(digest.bytes)
             );
         }
         Commands::Peers { action } => {
@@ -276,17 +318,29 @@ async fn main() -> Result<()> {
             match action {
                 PeerCommands::List => {
                     if store.peers.is_empty() {
-                        println!("No peers recorded yet. Run `sff peers discover` or `sff peers pin <ip>`.");
+                        println!(
+                            "No peers recorded yet. Run `sff peers discover` or `sff peers pin <ip>`."
+                        );
                     } else {
                         for p in &store.peers {
-                            let pin = if p.pinned { "PIN" } else { "   " };
+                            let flags = format!(
+                                "{}{}{}",
+                                if p.pinned { "PIN " } else { "" },
+                                if p.trusted { "TRUST " } else { "" },
+                                if p.auto_accept { "AUTO" } else { "" }
+                            );
                             let fp = p
                                 .fingerprint
                                 .as_deref()
                                 .map(|s| &s[..s.len().min(12)])
                                 .unwrap_or("-");
+                            let dir = p
+                                .save_dir
+                                .as_deref()
+                                .map(|d| format!(" dir:{}", d.display()))
+                                .unwrap_or_default();
                             println!(
-                                "[{pin}] {:20} {:>16}:{:<5} {:5} fp:{fp}",
+                                "[{flags:14}] {:18} {:>15}:{:<5} {:5} fp:{fp}{dir}",
                                 p.alias,
                                 p.ip,
                                 p.port,
@@ -309,12 +363,43 @@ async fn main() -> Result<()> {
                     };
                     let rec = store.pin(&target, port, alias, proto, fingerprint)?;
                     store.save()?;
-                    println!("Pinned {} ({}:{}, {})", rec.alias, rec.ip, rec.port, rec.protocol.as_str());
+                    println!(
+                        "Pinned {} ({}:{}, {})",
+                        rec.alias,
+                        rec.ip,
+                        rec.port,
+                        rec.protocol.as_str()
+                    );
                 }
                 PeerCommands::Unpin { target } => {
                     if store.unpin(&target) {
                         store.save()?;
                         println!("Unpinned '{target}'");
+                    } else {
+                        anyhow::bail!("peer '{target}' not found");
+                    }
+                }
+                PeerCommands::Trust {
+                    target,
+                    auto_accept,
+                    save_dir,
+                } => {
+                    let rec = store.set_trust(&target, auto_accept, save_dir)?;
+                    store.save()?;
+                    println!(
+                        "Trusted {} (auto_accept={}, save_dir={})",
+                        rec.alias,
+                        rec.auto_accept,
+                        rec.save_dir
+                            .as_deref()
+                            .map(|d| d.display().to_string())
+                            .unwrap_or_else(|| "default".to_string())
+                    );
+                }
+                PeerCommands::Untrust { target } => {
+                    if store.untrust(&target) {
+                        store.save()?;
+                        println!("Removed trust from '{target}'");
                     } else {
                         anyhow::bail!("peer '{target}' not found");
                     }
@@ -362,23 +447,58 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Resume { action } => {
+            let mut store = ResumeStore::load(&resolve_data_dir()?)?;
+            match action {
+                ResumeCommands::List => {
+                    if store.entries.is_empty() {
+                        println!("No interrupted transfers saved.");
+                    } else {
+                        for e in &store.entries {
+                            let pct = if e.total_bytes > 0 {
+                                (e.bytes_received as f64 / e.total_bytes as f64) * 100.0
+                            } else {
+                                0.0
+                            };
+                            println!(
+                                "{pct:5.1}%  {}/{}  {}  part:{}",
+                                format_bytes_mb(e.bytes_received),
+                                format_bytes_mb(e.total_bytes),
+                                e.file_name,
+                                e.part_path.display()
+                            );
+                        }
+                    }
+                }
+                ResumeCommands::Clean { delete_files } => {
+                    let removed = store.clean(delete_files);
+                    store.save()?;
+                    println!("Cleaned {removed} resume entr{}.", if removed == 1 { "y" } else { "ies" });
+                }
+            }
+        }
         Commands::Serve {
             port,
             interface,
             save_dir,
+            conflict,
             pin,
             http,
             no_multicast,
             yes,
+            resume_port,
         } => {
             let id = Arc::new(DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?);
-            let store = Arc::new(Mutex::new(PeerStore::load(&resolve_data_dir()?)?));
+            let data = resolve_data_dir()?;
+            let store = Arc::new(Mutex::new(PeerStore::load(&data)?));
+            let resume_store = Arc::new(Mutex::new(ResumeStore::load(&data)?));
             let protocol = if http {
                 ProtocolType::Http
             } else {
                 ProtocolType::Https
             };
             let dest_dir = save_dir.unwrap_or_else(default_save_dir);
+            let conflict_policy: ConflictPolicy = conflict.into();
             let (recv_tx, mut recv_rx) = mpsc::channel(32);
 
             let server = start_receive_server(
@@ -391,12 +511,28 @@ async fn main() -> Result<()> {
                     pin,
                     enable_multicast: !no_multicast,
                     auto_accept: yes,
-                    conflict_policy: ConflictPolicy::AutoRename,
+                    conflict_policy,
                 },
                 Some(store),
                 Some(recv_tx),
             )
             .await?;
+
+            let (res_rx_tx, mut res_rx_rx) = mpsc::channel(32);
+            let resume_srv = if let Some(rport) = resume_port {
+                Some(
+                    start_resume_server(
+                        rport,
+                        dest_dir.clone(),
+                        conflict_policy,
+                        resume_store,
+                        res_rx_tx,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
 
             println!(
                 "{SHORT_NAME} listening on port {} ({}, dual-stack IPv4/IPv6)",
@@ -406,7 +542,11 @@ async fn main() -> Result<()> {
             println!("Alias:       {}", id.alias);
             println!("SHA-256:     {}", id.fingerprint);
             println!("Save dir:    {}", dest_dir.display());
-            println!("Auto-accept: {yes} (pass --yes to accept incoming transfers)");
+            println!("Conflict:    {conflict:?}");
+            println!("Auto-accept: {yes} (trusted peers with auto_accept are always accepted)");
+            if let Some(rs) = &resume_srv {
+                println!("Resume port: {} (TCP offset-based resume active)", rs.port);
+            }
             for url in local_share_urls(protocol, server.port, interface.as_deref()) {
                 println!("Address:     {url}");
             }
@@ -418,18 +558,35 @@ async fn main() -> Result<()> {
             println!("Press Ctrl+C to stop.");
 
             let printer = tokio::spawn(async move {
-                while let Some(f) = recv_rx.recv().await {
-                    println!(
-                        "RECEIVED {} ({} bytes, blake3:{})",
-                        f.path.display(),
-                        f.bytes,
-                        &f.blake3_hex[..f.blake3_hex.len().min(16)]
-                    );
+                loop {
+                    tokio::select! {
+                        Some(f) = recv_rx.recv() => {
+                            println!(
+                                "RECEIVED {} ({}, blake3:{})",
+                                f.path.display(),
+                                format_bytes_mb(f.bytes),
+                                &f.blake3_hex[..f.blake3_hex.len().min(16)]
+                            );
+                        }
+                        Some(f) = res_rx_rx.recv() => {
+                            println!(
+                                "RECEIVED [resumed from {}] {} ({}, blake3:{})",
+                                format_bytes_mb(f.resumed_from),
+                                f.path.display(),
+                                format_bytes_mb(f.bytes),
+                                &f.blake3_hex[..f.blake3_hex.len().min(16)]
+                            );
+                        }
+                        else => break,
+                    }
                 }
             });
 
             tokio::signal::ctrl_c().await?;
             println!("\nShutting down...");
+            if let Some(rs) = resume_srv {
+                rs.stop().await;
+            }
             server.stop().await;
             printer.abort();
         }
@@ -467,10 +624,12 @@ async fn main() -> Result<()> {
             target,
             paths,
             port,
+            interface,
             pin,
             fingerprint,
             http,
             no_http_fallback,
+            resume_port,
         } => {
             let id = DeviceIdentity::load_or_create(&resolve_config_dir()?, false)?;
             let mut store = PeerStore::load(&resolve_data_dir()?)?;
@@ -500,6 +659,54 @@ async fn main() -> Result<()> {
                 )
             };
 
+            if let Some(rport) = resume_port {
+                let addr = format!("{}:{rport}", sff_core::protocol::format_url_host(&ip));
+                for path in &paths {
+                    let iface_clone = interface.clone();
+                    let res = send_file_resumable(
+                        &addr,
+                        path,
+                        Some(id.fingerprint.clone()),
+                        iface_clone.clone(),
+                        None,
+                        move |done, total, cur_bps, avg_bps, eta| {
+                            let pct = if total > 0 {
+                                (done as f64 / total as f64) * 100.0
+                            } else {
+                                100.0
+                            };
+                            let if_txt = iface_clone
+                                .as_deref()
+                                .map(|i| format!(" · {i}"))
+                                .unwrap_or_default();
+                            eprint!(
+                                "\r{pct:5.1}% · {}/{} · {} (avg {}) · ETA {}{if_txt}   ",
+                                format_bytes_mb(done),
+                                format_bytes_mb(total),
+                                format_speed_mbps(cur_bps),
+                                format_speed_mbps(avg_bps),
+                                format_eta(eta)
+                            );
+                        },
+                    )
+                    .await?;
+                    eprintln!();
+                    if res.skipped_identical {
+                        println!("Skipped identical file: {}", path.display());
+                    } else {
+                        println!(
+                            "Sent {} (resumed from {}, {} sent at {})",
+                            path.display(),
+                            format_bytes_mb(res.resumed_from),
+                            format_bytes_mb(res.bytes_sent_this_attempt),
+                            format_speed_mbps(res.average_bps)
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
+            let iface_label = interface.clone();
             let outcome = send_files_v2(
                 &id,
                 SendOptions {
@@ -510,34 +717,43 @@ async fn main() -> Result<()> {
                     expected_fingerprint: expected_fp,
                     pin,
                     local_port: DEFAULT_PORT,
+                    interface,
                 },
                 &paths,
-                |done, total, bps, eta| {
+                move |done, total, bps, eta| {
                     let pct = if total > 0 {
                         (done as f64 / total as f64) * 100.0
                     } else {
                         100.0
                     };
-                    let eta_txt = eta
-                        .map(|s| format!("{s:.1}s"))
-                        .unwrap_or_else(|| "-".to_string());
+                    let if_txt = iface_label
+                        .as_deref()
+                        .map(|i| format!(" · {i}"))
+                        .unwrap_or_default();
                     eprint!(
-                        "\r{pct:5.1}%  {done}/{total} B  {}  ETA {eta_txt}   ",
-                        format_rate(bps)
+                        "\r{pct:5.1}% · {}/{} · {} · ETA {}{if_txt}   ",
+                        format_bytes_mb(done),
+                        format_bytes_mb(total),
+                        format_speed_mbps(bps),
+                        format_eta(eta)
                     );
                 },
             )
             .await?;
             eprintln!();
-            println!(
-                "Sent {} file(s) ({} bytes) via {} to {}:{} at {}",
-                outcome.files_sent,
-                outcome.total_bytes,
-                outcome.protocol_used.as_str(),
-                ip,
-                dest_port,
-                format_rate(outcome.average_bps)
-            );
+            if outcome.files_sent == 0 && outcome.total_bytes == 0 {
+                println!("No files needed sending (skipped identical or declined).");
+            } else {
+                println!(
+                    "Sent {} file(s) ({}) via {} to {}:{} at {}",
+                    outcome.files_sent,
+                    format_bytes_mb(outcome.total_bytes),
+                    outcome.protocol_used.as_str(),
+                    ip,
+                    dest_port,
+                    format_speed_mbps(outcome.average_bps)
+                );
+            }
             if let Some(fp) = outcome.peer_fingerprint {
                 println!("Peer SHA-256: {fp}");
                 store.upsert(sff_core::peers::PeerRecord {
@@ -551,6 +767,9 @@ async fn main() -> Result<()> {
                     protocol: outcome.protocol_used,
                     device_model: None,
                     pinned: false,
+                    trusted: false,
+                    auto_accept: false,
+                    save_dir: None,
                     last_seen_unix: sff_core::peers::now_unix(),
                 });
                 let _ = store.save();

@@ -12,4 +12,5 @@ pub mod integrity;
 pub mod net_diag;
 pub mod peers;
 pub mod protocol;
+pub mod resume;
 pub mod stats;
