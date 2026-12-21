@@ -83,13 +83,15 @@ jobs:
 
       - name: Build offline vendored RPM
         working-directory: ${{ github.workspace }}
-        env:
-          GIT_DISCOVERY_ACROSS_FILESYSTEM: "1"
         run: |
           VERSION="$(awk -F': *' '/^Version:/{print $2}' packaging/sff.spec)"
           mkdir -p ~/rpmbuild/{SOURCES,SPECS}
-          git config --global --add safe.directory "$PWD"
-          git archive --format=tar.gz --prefix="sff-${VERSION}/" -o ~/rpmbuild/SOURCES/v${VERSION}.tar.gz HEAD
+          # actions/checkout .git is a gitdir file pointing at the host path,
+          # invisible inside container jobs — tar the checkout directly instead
+          # of `git archive` (identical sff-${VERSION}/ prefix, no .git).
+          tar --exclude='./.git' --exclude='./target' --exclude='./dist' \
+            -czf ~/rpmbuild/SOURCES/v${VERSION}.tar.gz \
+            --transform "s,^\.,sff-${VERSION}," .
           VENDOR_TMP="$(mktemp -d)"
           cargo vendor --locked "${VENDOR_TMP}/vendor" >/dev/null
           tar -C "${VENDOR_TMP}" -czf ~/rpmbuild/SOURCES/sff-${VERSION}-vendor.tar.gz vendor
@@ -168,8 +170,8 @@ jobs:
       - name: Build Flatpak bundle
         run: |
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak install -y --user flathub org.freedesktop.Sdk.Extension.rust-stable/x86_64/50
-          flatpak-builder --install-deps --force-clean --repo=repo build-dir packaging/io.github.jrixalo.sff.yml
+          flatpak install -y --user flathub org.freedesktop.Sdk.Extension.rust-stable/x86_64/25.08 || true
+          flatpak-builder --install-deps-from=flathub --force-clean --repo=repo build-dir packaging/io.github.jrixalo.sff.yml
           mkdir -p dist
           flatpak build-bundle repo dist/io.github.jrixalo.sff.flatpak io.github.jrixalo.sff
 
