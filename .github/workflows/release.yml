@@ -167,20 +167,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Prepare bundle output directory
-        run: mkdir -p dist
-
       - name: Build Flatpak bundle
         uses: flathub-infra/flatpak-github-actions/flatpak-builder@master
         with:
-          bundle: dist/io.github.jrixalo.sff.flatpak
+          bundle: io.github.jrixalo.sff.flatpak
           manifest-path: packaging/io.github.jrixalo.sff.yml
           cache-key: flatpak-builder-${{ github.sha }}
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: flatpak-x86_64
-          path: dist/*.flatpak
 
   release:
     name: Publish GitHub Release
