@@ -169,8 +169,9 @@ jobs:
 
       - name: Build Flatpak bundle
         run: |
-          # flatpak-builder's sandbox needs a machine-id in the container.
+          # flatpak-builder's sandbox needs a machine-id + session bus.
           mkdir -p /var/lib/dbus && dbus-uuidgen > /var/lib/dbus/machine-id && cp /var/lib/dbus/machine-id /etc/machine-id
+          eval "$(dbus-launch --sh-syntax)"
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install -y --user flathub org.freedesktop.Sdk.Extension.rust-stable/x86_64/25.08 || true
           flatpak-builder --install-deps-from=flathub --force-clean --repo=repo build-dir packaging/io.github.jrixalo.sff.yml
