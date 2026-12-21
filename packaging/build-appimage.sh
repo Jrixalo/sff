@@ -68,17 +68,27 @@ install -Dm0644 "${ROOT_DIR}/assets/sff-mark.svg" \
   "${APPDIR}/usr/share/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg"
 
 cp "${ROOT_DIR}/packaging/io.github.jrixalo.sff.desktop" "${APPDIR}/io.github.jrixalo.sff.desktop"
+icon_converted=0
 if command -v rsvg-convert >/dev/null 2>&1; then
-  rsvg-convert -w 256 -h 256 "${ROOT_DIR}/assets/sff-mark.svg" -o "${APPDIR}/io.github.jrixalo.sff.png"
-elif python3 -c "import gi; gi.require_version('GdkPixbuf','2.0')" >/dev/null 2>&1; then
-  python3 -c "
+  if rsvg-convert -w 256 -h 256 "${ROOT_DIR}/assets/sff-mark.svg" -o "${APPDIR}/io.github.jrixalo.sff.png"; then
+    icon_converted=1
+  fi
+fi
+if [[ "${icon_converted}" -eq 0 ]] && python3 -c "import gi; gi.require_version('GdkPixbuf','2.0')" >/dev/null 2>&1; then
+  if python3 -c "
 import gi; gi.require_version('GdkPixbuf','2.0')
 from gi.repository import GdkPixbuf
 pb = GdkPixbuf.Pixbuf.new_from_file_at_scale('${ROOT_DIR}/assets/sff-mark.svg', 256, 256, True)
 pb.savev('${APPDIR}/io.github.jrixalo.sff.png', 'png', [], [])
-"
+"; then
+    icon_converted=1
+  fi
+fi
+if [[ "${icon_converted}" -eq 0 ]]; then
+  # No SVG rasterizer available: ship the SVG itself as .DirIcon.
+  cp "${ROOT_DIR}/assets/sff-mark.svg" "${APPDIR}/.DirIcon"
 else
-  cp "${ROOT_DIR}/assets/sff-mark.svg" "${APPDIR}/io.github.jrixalo.sff.svg"
+  cp "${APPDIR}/io.github.jrixalo.sff.png" "${APPDIR}/.DirIcon"
 fi
 cp "${ROOT_DIR}/packaging/io.github.jrixalo.sff.metainfo.xml" \
   "${APPDIR}/usr/share/metainfo/io.github.jrixalo.sff.appdata.xml"
