@@ -26,7 +26,28 @@
     <color type="primary" scheme_preference="light">#A8443F</color>
     <color type="primary" scheme_preference="dark">#161311</color>
   </branding>
-  <!-- Add <screenshots> pointing to captured PNG UI screenshots prior to Flathub submission. -->
+  <screenshots>
+    <screenshot type="default">
+      <caption>Send files to a nearby peer, with drag-and-drop and queued transfers</caption>
+      <image>https://raw.githubusercontent.com/Jrixalo/sff/main/assets/screenshots/sff-send.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Receive engine with staged .sff.part uploads and BLAKE3 verification</caption>
+      <image>https://raw.githubusercontent.com/Jrixalo/sff/main/assets/screenshots/sff-receive.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Transfer history with peer, speed, and BLAKE3 hash per entry</caption>
+      <image>https://raw.githubusercontent.com/Jrixalo/sff/main/assets/screenshots/sff-history.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Network diagnostics: device identity, interface pinning, and LAN interfaces</caption>
+      <image>https://raw.githubusercontent.com/Jrixalo/sff/main/assets/screenshots/sff-network.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Settings for transfers, updates, and system information</caption>
+      <image>https://raw.githubusercontent.com/Jrixalo/sff/main/assets/screenshots/sff-settings.png</image>
+    </screenshot>
+  </screenshots>
   <launchable type="desktop-id">io.github.jrixalo.sff.desktop</launchable>
   <url type="homepage">https://github.com/Jrixalo/sff</url>
   <url type="bugtracker">https://github.com/Jrixalo/sff/issues</url>

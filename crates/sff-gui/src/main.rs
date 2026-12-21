@@ -43,6 +43,112 @@ use tracing_subscriber::prelude::*;
 const THEME_CSS: &str = include_str!("style.css");
 const APP_MARK_SVG: &[u8] = include_bytes!("../../../assets/sff-mark.svg");
 
+/// Off-screen screenshot support for #26 / Flathub: when `SFF_SCREENSHOT_DIR`
+/// is set, the window snapshot of every stack page is written there as PNG
+/// and the app quits. Inert in normal use.
+fn screenshot_one_page(
+    window: &adw::ApplicationWindow,
+    renderer: &gtk4::gsk::Renderer,
+    page: &str,
+    out_dir: &std::path::Path,
+) -> bool {
+    use gtk4::gdk::prelude::PaintableExt;
+    use gtk4::gsk::prelude::GskRendererExt;
+    let width = window.width().max(1) as f64;
+    let height = window.height().max(1) as f64;
+    let paintable = gtk4::WidgetPaintable::new(Some(window));
+    let snapshot = gtk4::Snapshot::new();
+    paintable.snapshot(&snapshot, width, height);
+    let Some(node) = snapshot.to_node() else {
+        eprintln!("screenshot {page}: empty render node");
+        return false;
+    };
+    let texture = renderer.render_texture(&node, None);
+    let path = out_dir.join(format!("sff-{page}.png"));
+    match texture.save_to_png(&path) {
+        Ok(()) => {
+            eprintln!(
+                "screenshot {page}: {} ({}x{})",
+                path.display(),
+                texture.width(),
+                texture.height()
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!("screenshot {page}: save failed: {e}");
+            false
+        }
+    }
+}
+
+fn maybe_capture_screenshots(window: adw::ApplicationWindow, stack: adw::ViewStack) {
+    use gtk4::gsk::prelude::GskRendererExt;
+    let Ok(dir) = std::env::var("SFF_SCREENSHOT_DIR") else {
+        return;
+    };
+    let out_dir = std::path::PathBuf::from(dir);
+    if std::fs::create_dir_all(&out_dir).is_err() {
+        eprintln!("screenshot: cannot create {}", out_dir.display());
+        return;
+    }
+    let pages = ["send", "receive", "history", "network", "settings"];
+    let win = window.clone();
+    let stk = stack.clone();
+    let mut attempts = 0u32;
+    // Delay past the 3 s toast timeout so no toast overlays the shots.
+    glib::timeout_add_local(std::time::Duration::from_millis(3500), move || {
+        attempts += 1;
+        let Some(display) = gdk::Display::default() else {
+            eprintln!("screenshot: no display");
+            return glib::ControlFlow::Break;
+        };
+        // Prefer the window's own surface; fall back to a display renderer
+        // (Broadway surfaces may not materialise until a client connects).
+        let renderer = match win.surface() {
+            Some(surface) => gtk4::gsk::Renderer::for_surface(&surface),
+            None => {
+                eprintln!("screenshot: no surface yet (attempt {attempts}) w={} h={}", win.width(), win.height());
+                None
+            }
+        };
+        let Some(renderer) = renderer else {
+            if attempts >= 20 {
+                eprintln!("screenshot: giving up after {attempts} attempts");
+                return glib::ControlFlow::Break;
+            }
+            return glib::ControlFlow::Continue;
+        };
+        eprintln!("screenshot: renderer ready attempt={attempts} {}x{}", win.width(), win.height());
+        if !renderer.is_realized() && renderer.realize_for_display(&display).is_err() {
+            eprintln!("screenshot: renderer realize failed");
+            return glib::ControlFlow::Break;
+        }
+        let mut ok = true;
+        for page in pages {
+            stk.set_visible_child_name(page);
+            // Let the stack transition/layout settle before snapshotting.
+            let ctx = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            ok &= screenshot_one_page(&win, &renderer, page, &out_dir);
+        }
+        eprintln!(
+            "screenshot: done ok={ok} dir={}",
+            out_dir.display()
+        );
+        if let Some(app) = win.application() {
+            app.quit();
+        }
+        glib::ControlFlow::Break
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListenerState {
     Stopped,
@@ -2832,6 +2938,8 @@ fn build_ui(
     });
 
     window.present();
+
+    maybe_capture_screenshots(window.clone(), stack.clone());
 }
 
 fn main() -> glib::ExitCode {
