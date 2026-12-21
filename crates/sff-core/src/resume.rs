@@ -13,6 +13,7 @@ use crate::sidecar_tls::{
 use crate::stats::TransferStats;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::io::SeekFrom;
@@ -24,7 +25,7 @@ use tokio::sync::{Mutex, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_RESUME_PORT: u16 = 53318;
-const CHUNK_SIZE: usize = 256 * 1024;
+const CHUNK_SIZE: usize = 512 * 1024;
 const CHECKPOINT_INTERVAL_BYTES: u64 = 1024 * 1024;
 const MAX_RESUME_HEADER_BYTES: usize = 64 * 1024;
 
@@ -442,7 +443,7 @@ async fn handle_resume_conn(
     // Always derive peer identity from the mTLS-verified client certificate, never from client JSON.
     let verified_fp = extract_verified_client_fingerprint(&stream)?;
     let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
+    let mut reader = BufReader::with_capacity(64 * 1024, read_half);
     let mut raw_header = Vec::new();
     let n = tokio::time::timeout(
         limits.header_read_timeout,
@@ -642,6 +643,11 @@ async fn handle_resume_conn(
         }
 
         let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut inline_hashers = if start_offset == 0 {
+            Some((Sha256::new(), blake3::Hasher::new()))
+        } else {
+            None
+        };
         let mut read_err: Option<anyhow::Error> = None;
         while bytes_received < req.total_bytes {
             let to_read = (req.total_bytes - bytes_received).min(buf.len() as u64) as usize;
@@ -664,6 +670,10 @@ async fn handle_resume_conn(
                     break;
                 }
                 Ok(Ok(read_n)) => {
+                    if let Some((sha, b3)) = inline_hashers.as_mut() {
+                        sha.update(&buf[..read_n]);
+                        b3.update(&buf[..read_n]);
+                    }
                     if let Err(err) = file.write_all(&buf[..read_n]).await {
                         read_err = Some(err.into());
                         break;
@@ -722,8 +732,19 @@ async fn handle_resume_conn(
             return Err(err);
         }
 
-        // Always verify mandatory SHA-256 before committing; send final status ack to client.
-        let actual = hash_file_sha256(&part_path).await?;
+        // Always verify mandatory SHA-256 before committing; fresh transfers verify inline
+        // without re-reading the entire file from disk, while resumed transfers verify full `.sff.part`.
+        let (actual, precomputed_blake3) = if let Some((sha, b3)) = inline_hashers {
+            let digest = sha.finalize();
+            let mut hex = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            (hex, Some(b3.finalize().to_hex().to_string()))
+        } else {
+            (hash_file_sha256(&part_path).await?, None)
+        };
         if !actual.eq_ignore_ascii_case(&expected_sha256) {
             let _ = tokio::fs::remove_file(&part_path).await;
             let snap = {
@@ -751,10 +772,13 @@ async fn handle_resume_conn(
             let _ = ResumeStore::persist_snapshot(snap).await;
         }
 
-        let blake3_hex = hash_file_blake3(&final_path)
-            .await
-            .map(|d| d.blake3_hex)
-            .unwrap_or_default();
+        let blake3_hex = match precomputed_blake3 {
+            Some(hex) => hex,
+            None => hash_file_blake3(&final_path)
+                .await
+                .map(|d| d.blake3_hex)
+                .unwrap_or_default(),
+        };
 
         write_resume_final_ack(&mut write_half, true, "committed", Some(blake3_hex.clone()))
             .await?;

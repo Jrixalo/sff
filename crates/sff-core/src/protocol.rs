@@ -1,13 +1,12 @@
 use crate::device_cert::DeviceIdentity;
 use crate::integrity::{
-    ConflictPolicy, DestinationDecision, finalize_part, hash_file_blake3, part_path_for,
-    resolve_destination_with_reserved,
+    ConflictPolicy, DestinationDecision, finalize_part, hash_file_blake3, hash_file_sha256,
+    part_path_for, resolve_destination_with_reserved,
 };
 use crate::net_diag::is_virtual_interface_name;
 use crate::peers::{PeerRecord, PeerStore, now_unix, resolve_scoped_ipv6_host};
 use crate::stats::TransferStats;
 use anyhow::{Context, Result};
-use localsend::crypto::hash::sha256_file_content;
 use localsend::http::client::{ClientError, LsHttpClient, LsHttpClientV2};
 use localsend::http::dto_v2::{PrepareUploadRequestDtoV2, RegisterDtoV2};
 use localsend::http::server::common::save::FileUploadTarget;
@@ -219,8 +218,7 @@ pub async fn build_file_dto(file_id: String, path: &Path) -> Result<FileDto> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .context("file has no name")?;
-    let cancel = CancellationToken::new();
-    let sha256 = sha256_file_content(FileContent::Path(path.to_path_buf()), &cancel, |_| {})
+    let sha256 = hash_file_sha256(path)
         .await
         .with_context(|| format!("failed to hash {}", path.display()))?;
 
@@ -693,13 +691,47 @@ pub async fn send_files_v2(
     }
     let overall_start = std::time::Instant::now();
 
-    let mut files_map = HashMap::new();
-    let mut path_by_id = HashMap::new();
-    for path in paths {
+    let mut files_map = HashMap::with_capacity(paths.len());
+    let mut path_by_id = HashMap::with_capacity(paths.len());
+    if paths.len() == 1 {
+        let path = &paths[0];
         let id = uuid::Uuid::new_v4().to_string();
         let dto = build_file_dto(id.clone(), path).await?;
         path_by_id.insert(id.clone(), path.clone());
         files_map.insert(id, dto);
+    } else {
+        // Bounded concurrent pre-hashing across up to 4 workers keeps memory bounded
+        // while utilizing multi-core SHA-256 hardware acceleration on multi-file v2.2 batches.
+        let hash_sem = Arc::new(Semaphore::new(4));
+        let mut hash_tasks = tokio::task::JoinSet::new();
+        for path in paths {
+            let sem = hash_sem.clone();
+            let path_owned = path.clone();
+            let id = uuid::Uuid::new_v4().to_string();
+            hash_tasks.spawn(async move {
+                let _permit = sem.acquire_owned().await.expect("semaphore open");
+                let dto = build_file_dto(id.clone(), &path_owned).await?;
+                Ok::<(String, PathBuf, FileDto), anyhow::Error>((id, path_owned, dto))
+            });
+        }
+        while let Some(res) = hash_tasks.join_next().await {
+            match res {
+                Ok(Ok((id, path_owned, dto))) => {
+                    path_by_id.insert(id.clone(), path_owned);
+                    files_map.insert(id, dto);
+                }
+                Ok(Err(err)) => {
+                    hash_tasks.abort_all();
+                    while hash_tasks.join_next().await.is_some() {}
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    hash_tasks.abort_all();
+                    while hash_tasks.join_next().await.is_some() {}
+                    return Err(join_err.into());
+                }
+            }
+        }
     }
 
     if opts.expected_fingerprint.is_some() && opts.protocol == ProtocolType::Http {

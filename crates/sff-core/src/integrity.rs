@@ -1,14 +1,11 @@
-use localsend::crypto::hash::sha256_file_content;
-use localsend::model::transfer::FileContent;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncReadExt;
-use tokio_util::sync::CancellationToken;
 
-const HASH_BUF_SIZE: usize = 256 * 1024;
+const HASH_BUF_SIZE: usize = 1024 * 1024; // 1 MiB reusable streaming hash buffer
 /// Standard POSIX/Linux `NAME_MAX` limit in bytes.
 pub const MAX_FILENAME_BYTES: usize = 255;
 const PART_SUFFIX: &str = ".sff.part";
@@ -38,15 +35,15 @@ pub struct FileDigest {
     pub bytes: u64,
 }
 
-/// Compute a streaming BLAKE3 digest for a file without loading it into memory.
-pub async fn hash_file_blake3(path: &Path) -> io::Result<FileDigest> {
-    let mut file = tokio::fs::File::open(path).await?;
+/// Compute a streaming BLAKE3 digest synchronously using a single reusable 1 MiB buffer.
+pub fn hash_file_blake3_sync(path: &Path) -> io::Result<FileDigest> {
+    let mut file = fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; HASH_BUF_SIZE];
     let mut total = 0u64;
 
     loop {
-        let n = file.read(&mut buf).await?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -60,12 +57,39 @@ pub async fn hash_file_blake3(path: &Path) -> io::Result<FileDigest> {
     })
 }
 
-/// Compute a streaming SHA-256 digest (lowercase hex) compatible with Protocol v2.2.
-pub async fn hash_file_sha256(path: &Path) -> io::Result<String> {
-    let cancel = CancellationToken::new();
-    sha256_file_content(FileContent::Path(path.to_path_buf()), &cancel, |_| {})
+/// Compute a streaming BLAKE3 digest off the async executor without loading the file into memory.
+pub async fn hash_file_blake3(path: &Path) -> io::Result<FileDigest> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || hash_file_blake3_sync(&path))
         .await
-        .map_err(|e| io::Error::other(e.to_string()))
+        .map_err(|e| io::Error::other(format!("blocking blake3 hash task failed: {e}")))?
+}
+
+/// Compute a streaming SHA-256 digest (lowercase hex) compatible with Protocol v2.2
+/// off the async executor using a single reusable 1 MiB buffer.
+pub async fn hash_file_sha256(path: &Path) -> io::Result<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut file = fs::File::open(&path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; HASH_BUF_SIZE];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok(hex)
+    })
+    .await
+    .map_err(|e| io::Error::other(format!("blocking sha256 hash task failed: {e}")))?
 }
 
 /// Atomically write `data` to `path` using a unique temporary sibling file and `sync_all()`

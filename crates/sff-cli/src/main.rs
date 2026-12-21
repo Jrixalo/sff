@@ -274,6 +274,9 @@ enum Commands {
         /// Maximum automatic retries per file on transient connection drops (`--fast-port` directory engine).
         #[arg(long, default_value_t = 5)]
         max_retries: u32,
+        /// Maximum bounded adaptive worker streams for `--fast-port` directory transfers (1..=8).
+        #[arg(long)]
+        workers: Option<usize>,
         /// Reject symlinks instead of skipping them during directory transfers.
         #[arg(long)]
         reject_symlinks: bool,
@@ -1501,6 +1504,7 @@ async fn main() -> Result<()> {
             transfer_id,
             segment_size,
             max_retries,
+            workers,
             reject_symlinks,
         } => {
             if fast_port.is_some() && resume_port.is_some() {
@@ -1610,6 +1614,8 @@ async fn main() -> Result<()> {
                                 max_retries_per_file: max_retries,
                                 ..RetryPolicy::default()
                             },
+                            max_workers: workers
+                                .unwrap_or_else(|| DirTransferOptions::default().max_workers),
                             cancel,
                             cancel_deletes_partials: false,
                             ..DirTransferOptions::default()
@@ -1632,14 +1638,15 @@ async fn main() -> Result<()> {
                                 .map(|i| format!(" · {i}"))
                                 .unwrap_or_default();
                             eprint!(
-                                "\rseg:{} · files:{} (+{} skipped) · {} · {} (avg {}) · retries:{}{}   ",
+                                "\rseg:{} · files:{} (+{} skipped) · {} · {} (avg {}) · {}w · retries:{}{}   ",
                                 p.segment_index,
                                 p.files_sent,
                                 p.files_skipped,
                                 format_bytes_mb(p.bytes_done),
                                 format_speed_mbps(p.instant_bps),
                                 format_speed_mbps(p.average_bps),
-                                p.reconnects,
+                                p.active_workers,
+                                p.retries,
                                 if_txt
                             );
                             let _ = io::stderr().flush();
@@ -1660,11 +1667,13 @@ async fn main() -> Result<()> {
                         String::new()
                     };
                     println!(
-                        "Sent {} file(s) ({}, {} dir(s), {} segment(s){skip_note}{resume_note}) via mTLS sff-v1 dir-engine [{}] to {addr} — upload: {}, end-to-end: {}",
+                        "Sent {} file(s) ({}, {} dir(s), {} segment(s), {}w peak, {} batch(es){skip_note}{resume_note}) via mTLS sff-v1 dir-engine [{}] to {addr} — upload: {}, end-to-end: {}",
                         outcome.files_sent,
                         format_bytes_mb(outcome.bytes_transferred),
                         outcome.directories_created,
                         outcome.segments_sent,
+                        outcome.peak_workers,
+                        outcome.batches_sent,
                         outcome.transfer_id,
                         format_speed_mbps(outcome.upload_bps),
                         format_speed_mbps(outcome.end_to_end_bps),

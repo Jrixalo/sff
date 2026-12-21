@@ -1220,6 +1220,7 @@ async fn cancellation_expiration_cleanup_and_corrupt_body_rejection() {
                 final_path: canon_dst.join("expired.bin"),
                 bytes_received: 5,
             }),
+            active_files: Vec::new(),
         })
         .unwrap();
 
