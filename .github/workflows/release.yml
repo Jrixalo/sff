@@ -167,6 +167,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Prepare bundle output directory
+        run: mkdir -p dist
+
       - name: Build Flatpak bundle
         uses: flathub-infra/flatpak-github-actions/flatpak-builder@master
         with:
