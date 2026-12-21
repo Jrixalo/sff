@@ -61,8 +61,8 @@ install -Dm0644 packaging/io.github.jrixalo.sff.metainfo.xml \
 install -Dm0644 assets/sff-mark.svg \
     %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg
 install -Dm0644 packaging/sff.service \
-    %{buildroot}%{_userunitdir}/sff.service
-sed -i 's|%h/.local/bin/sff|%{_bindir}/sff|g' %{buildroot}%{_userunitdir}/sff.service
+    %{buildroot}%{_datadir}/systemd/user/sff.service
+sed -i 's|%h/.local/bin/sff|%{_bindir}/sff|g' %{buildroot}%{_datadir}/systemd/user/sff.service
 install -Dm0644 packaging/sff-send.desktop \
     %{buildroot}%{_datadir}/kio/servicemenus/sff-send.desktop
 # Nautilus only loads user scripts from ~/.local/share/nautilus/scripts/ (installed by `sff install-desktop`).
@@ -77,7 +77,7 @@ install -Dm0755 packaging/nautilus-send-with-sff.sh \
 %{_datadir}/applications/io.github.jrixalo.sff.desktop
 %{_datadir}/metainfo/io.github.jrixalo.sff.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/io.github.jrixalo.sff.svg
-%{_userunitdir}/sff.service
+%{_datadir}/systemd/user/sff.service
 %{_datadir}/kio/servicemenus/sff-send.desktop
 %{_datadir}/sff/nautilus-send-with-sff.sh
 
