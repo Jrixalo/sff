@@ -1,6 +1,6 @@
 # Maintainer: Jrixalo <365232036+Jrixalo@users.noreply.github.com>
 pkgname=sff
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc="Somewhat Fucking Fast — native serverless LAN file transfers (GTK4/libadwaita + CLI)"
 arch=('x86_64' 'aarch64')

@@ -61,7 +61,7 @@ SFF ships build definitions and GitHub Actions release workflows for:
 - **Fedora RPM** — [`packaging/sff.spec`](packaging/sff.spec)
 - **AppImage** — [`packaging/build-appimage.sh`](packaging/build-appimage.sh)
 
-The [v0.7.0 Release](https://github.com/Jrixalo/sff/releases/tag/v0.7.0) currently publishes verified `x86_64` artifacts (`sff-x86_64-unknown-linux-musl.tar.gz`, `SFF-0.7.0-x86_64.AppImage`, `sff-0.7.0-1.fc45.x86_64.rpm`, `io.github.jrixalo.sff.flatpak`, and `SHA256SUMS.txt`). The `aarch64-unknown-linux-musl` tarball is defined in [`.github/workflows/release.yml`](.github/workflows/release.yml) and will publish automatically once the CI release workflow is repaired.
+The [v0.8.0 Release](https://github.com/Jrixalo/sff/releases/tag/v0.8.0) publishes verified `x86_64` artifacts (`sff-x86_64-unknown-linux-musl.tar.gz`, `SFF-0.8.0-x86_64.AppImage`, `sff-0.8.0-1.fc45.x86_64.rpm`, `io.github.jrixalo.sff.flatpak`, and `SHA256SUMS.txt`), with the `aarch64-unknown-linux-musl` tarball defined in [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ---
 
@@ -190,7 +190,7 @@ cargo build --release --locked -p sff-cli -p sff-gui
   - `3/3` `sff-v1` fast-mode tests (`crates/sff-core/tests/m4_fast_mode.rs`): 4-stream parallel transfer matching `BLAKE3`, nested directory batching, instant text delivery
 - **Platform notes:** Verified live on Fedora 45 (COSMIC Wayland, `wlp194s0`, release binaries installed to `~/.local/bin`, zero-warning GUI launch, `sff sysinfo`, `sff update --check`, `sff bug-report`, and `GNOME`/`KDE`/`COSMIC` XDG `install-desktop` checks). The CachyOS/Arch `pacman` installer path and `PKGBUILD` are syntax-checked and ready for live testing on Arch/CachyOS. Upstream LocalSend interop has been tested against `localsend` core on the same host (not yet against a separate physical device on the LAN), and receiving `sff-v1` / clipboard text currently runs via `sff serve --fast-port`.
 
-See [`CHANGELOG.md`](CHANGELOG.md) for the full release history from **`v0.1.0`** through **`v0.7.0`**.
+See [`CHANGELOG.md`](CHANGELOG.md) for the full release history from **`v0.1.0`** through **`v0.8.0`**.
 
 ---
 

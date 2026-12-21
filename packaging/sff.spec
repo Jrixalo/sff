@@ -1,7 +1,7 @@
 %bcond_with vendor
 
 Name:           sff
-Version:        0.7.0
+Version:        0.8.0
 Release:        1%{?dist}
 Summary:        Somewhat Fucking Fast — native serverless LAN file transfers
 License:        Apache-2.0
@@ -82,6 +82,8 @@ install -Dm0755 packaging/nautilus-send-with-sff.sh \
 %{_datadir}/sff/nautilus-send-with-sff.sh
 
 %changelog
+* Tue Dec 22 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.8.0-1
+- Phase 3: resilient segmented directory engine with checkpoints, small-file batching, multi-worker transfers, telemetry, capability negotiation, and SafeDirFd hardening; Flathub screenshots and metainfo metadata
 * Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.7.0-1
 - Add SHA-256 verified update checker & prompt, universal DE/distro auto-detection (Fedora, CachyOS, GNOME, KDE, COSMIC), file-arg preloading in sff-gui, persistent Settings tab, system info, redacted WARN/ERROR logging, and bug report preview
 * Sun Dec 20 2026 Jrixalo <365232036+Jrixalo@users.noreply.github.com> - 0.6.0-1

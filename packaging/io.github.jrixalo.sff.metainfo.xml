@@ -69,6 +69,11 @@
     <binary>sff-gui</binary>
   </provides>
   <releases>
+    <release version="0.8.0" date="2026-12-22">
+      <description>
+        <p>Added a resumable segmented directory transfer engine with persistent checkpoints, Phase 3 performance engineering (small-file batching, bounded multi-worker streams, inline hashing, telemetry), explicit capability negotiation, and kernel directory-relative SafeDirFd hardening — fully wire-compatible with the previous release. Also added Flathub screenshots and AppStream metadata.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-20">
       <description>
         <p>Added SHA-256 verified update checking and prompts, universal distro/desktop auto-detection (Fedora, Atomic Fedora, CachyOS/Arch, GNOME, KDE Plasma, COSMIC), CLI file-argument pre-loading in sff-gui, a persistent Settings tab, System Information, privacy-safe WARN/ERROR logging, and redacted bug report previews.</p>

@@ -12,7 +12,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CACHE_BASE="${XDG_CACHE_HOME:-${HOME}/.cache}"
 OUT_DIR="${1:-${SFF_DIST_DIR:-${CACHE_BASE}/sff-dist}}"
 BUILD_DIR="${SFF_BUILD_DIR:-${CACHE_BASE}/sff-build}"
-VERSION="${SFF_VERSION:-0.7.0}"
+VERSION="${SFF_VERSION:-0.8.0}"
 ARCH="${SFF_ARCH:-$(uname -m)}"
 
 resolve_target_dir() {

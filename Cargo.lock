@@ -2919,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "sff-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "sff-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2960,7 +2960,7 @@ dependencies = [
 
 [[package]]
 name = "sff-gui"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "dirs",
  "gtk4",
